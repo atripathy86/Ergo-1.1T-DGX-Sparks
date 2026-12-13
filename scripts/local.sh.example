@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Copy to scripts/local.sh (gitignored). Exported environment values take precedence over it.
+# Every setting and its default is in scripts/config.sh.
+
+# --- the four Sparks (TP=4 only) -------------------------------------------------------------------------------------
+WORKER=spark2
+WORKER2=spark3
+WORKER3=spark4
+MASTER_ADDR=10.80.0.1
+PORT=8888
+# ConnectX-7 fabric interface & RDMA HCAs (defaults are port 1; use enp1s0f0np0 / rocep1s0f0,roceP2p1s0f0 for port 0)
+SOCKET_IFNAME=enp1s0f1np1
+NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1
+
+# --- weights (served from spark1 to spark2..spark4 over CX7 NFS) -----------------------------------------------------
+# Default is mul1 ($HOME/models/hf/Ergo-1.1T-EXL3-2.5bpw-mul1). Set ERGO_MCG=1 (or pass --mcg) for mcg quants.
+# ERGO_MCG=0
+MODEL_DIR="$HOME/models/hf/Ergo-1.1T-EXL3-2.5bpw-mul1"
+DSPARK_DIR="$HOME/models/hf/Ergo-dspark"
+NFS_SERVER=10.80.0.1
+
+# --- serving (5-bit Hadamard KV cache via TF_ERGO_KV5=1 by default for mul1) -----------------------------------------
+KV=fp8
+TF_ERGO_KV5=1
+PARALLEL=4
+CONTEXT=524288
+PREFILL_SHARE=0.68
+# TF_EXTRA_EOS=
+# SERVE_EXTRA_ARGS=

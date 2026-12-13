@@ -1,0 +1,67 @@
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index 36a5da58..784b64a6 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -16,7 +16,9 @@ fn openerOf(m: Markers) []const u8 {
+     return if (std.mem.eql(u8, m.close, mm_markers.close)) "<mm:think>" else think_open;
+ }
+ pub const channel_markers: Markers = .{ .open = "<|channel>thought", .close = "<channel|>" };
+-/// (opener, closer) of a tool call's markup: Qwen's, Gemma 4's, DeepSeek-V4's DSML block, LFM2's, V4.1's spaced DSML.
++/// Amazon-FMR/Ergo reasoning block: prompt opens `<ctrl1>`, reply closes with `<ctrl2>`.
++pub const ergo_markers: Markers = .{ .open = "", .close = "<ctrl2>" };
++/// (opener, closer) of a tool call's markup: Qwen's, Gemma 4's, DeepSeek-V4's DSML block, LFM2's, V4.1's spaced DSML, Ergo's `<ctrl3>..<ctrl4>`.
+ pub const calls = [_][2][]const u8{
+     .{ "<tool_call>", "</tool_call>" },
+     .{ "<|tool_call>", "<tool_call|>" },
+@@ -24,9 +26,10 @@ pub const calls = [_][2][]const u8{
+     .{ "<|tool_call_start|>", "<|tool_call_end|>" },
+     .{ "<\u{ff5c}DSML\u{ff5c} calls>", "</\u{ff5c}DSML\u{ff5c} calls>" },
+     .{ "<｜DSML｜function_calls>", "</｜DSML｜function_calls>" },
++    .{ "<ctrl3>", "<ctrl4>" },
+ };
+ /// Each opener's payload lead: Gemma 4's ``call:`` (26B: ``:``), DSML's invoke; the other openers have none.
+-const leads = [calls.len][]const []const u8{ &.{}, &.{ "call:", ":" }, &.{"<\u{ff5c}DSML\u{ff5c}invoke"}, &.{}, &.{"<\u{ff5c}DSML\u{ff5c} invoke"}, &.{"<｜DSML｜invoke"} };
++const leads = [calls.len][]const []const u8{ &.{}, &.{ "call:", ":" }, &.{"<\u{ff5c}DSML\u{ff5c}invoke"}, &.{}, &.{"<\u{ff5c}DSML\u{ff5c} invoke"}, &.{"<｜DSML｜invoke"}, &.{} };
+ 
+ /// The call openers a stream watches for, with their payload leads.
+ pub const Openers = struct { calls: []const [2][]const u8, leads: []const []const []const u8 };
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 0fd24446..21363249 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -171,6 +171,7 @@ pub const Server = struct {
+             log.line("TF_EXTRA_EOS: a reply also ends at {s} ({d} stop ids)", .{ raw, srv.eos.len });
+         }
+         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
++        if (text.tokenId("<ctrl1>") != null and text.tokenId(reply_text.ergo_markers.close) != null and text.tokenId("<ctrl100>") != null) srv.markers = reply_text.ergo_markers;
+         const minimax = text.tokenId(reply_text.mm_markers.close) != null;
+         if (minimax) srv.markers = reply_text.mm_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
+         srv.close_id = text.tokenId(srv.markers.close);
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index af51d778..35f7306f 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -63,6 +63,7 @@ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
+     var closers: tool_closers.Closers = .{ .text = text };
+     var no_tc = false;
+     var no_gemma = false;
++    var no_ergo = false;
+     while (std.mem.indexOfScalarPos(u8, text, pos, '<')) |s| {
+         if (code.check(text, s, true) == .skip) {
+             pos = code.skip_end;
+@@ -93,6 +94,15 @@ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
+                 }
+                 no_gemma = true;
+             }
++            if (!no_ergo and std.mem.startsWith(u8, text[s..], "<ctrl3>")) {
++                if (find(text, "<ctrl4>", s + 7)) |e| {
++                    if (bounds.openedBefore(text, s + 7, e, "<ctrl3>", false, &code)) |n| {
++                        break :blk .{ .start = s, .end = n, .payload = "", .complete = false };
++                    }
++                    break :blk .{ .start = s, .end = e + 7, .payload = strip(text[s + 7 .. e]) };
++                }
++                no_ergo = true;
++            }
+             var j = s + 1;
+             if (j >= text.len or !(std.ascii.isAlphabetic(text[j]) or text[j] == '_')) break :blk null;
+             j += 1;

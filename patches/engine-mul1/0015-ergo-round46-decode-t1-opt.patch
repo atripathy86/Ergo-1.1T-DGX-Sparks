@@ -1,0 +1,413 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 2c2f5915..1a4142d3 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -7064,7 +7064,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_hsk_up_k5(
+     const int bid = blockIdx.x;
+     int dp_tiles = (total_tiles / G) * G;
+     int sk_tiles = total_tiles - dp_tiles;
+-    if (dp_tiles >= G && sk_tiles > 0 && sk_tiles < 8) {
++    if (dp_tiles >= 2 * G && sk_tiles >= 168) {
++        dp_tiles = total_tiles;
++        sk_tiles = 0;
++    } else if (dp_tiles >= G && sk_tiles > 0 && sk_tiles < 8) {
+         dp_tiles -= G;
+         sk_tiles += G;
+     }
+@@ -7392,7 +7395,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_hsk_dn_k5_hs(
+     const int bid = blockIdx.x;
+     int dp_tiles = (total_tiles / G) * G;
+     int sk_tiles = total_tiles - dp_tiles;
+-    if (dp_tiles >= G && sk_tiles > 0 && sk_tiles < 8) {
++    if (dp_tiles >= 3 * G && sk_tiles >= 160) {
++        dp_tiles = total_tiles;
++        sk_tiles = 0;
++    } else if (dp_tiles >= G && sk_tiles > 0 && sk_tiles < 8) {
+         dp_tiles -= G;
+         sk_tiles += G;
+     }
+diff --git a/zig/src/fabric/tp/roce_multi.zig b/zig/src/fabric/tp/roce_multi.zig
+index 07d46a60..31999faa 100644
+--- a/zig/src/fabric/tp/roce_multi.zig
++++ b/zig/src/fabric/tp/roce_multi.zig
+@@ -664,18 +664,20 @@ pub const Roce = struct {
+ 
+     fn parseRsConfig(wire: WireKind, relay: bool, world: u32) struct { opts: u32, capped: bool } {
+         if (wire != .verbs or relay or world != 4) return .{ .opts = 0, .capped = false };
+-        // R19 default: 2-hop Direct RS+AG at >= 256 KiB (keeps all C=1 w1..w9 uniformly 1-hop; sh16..sh36 and draft S2..S4 use 2-hop RS+AG).
+-        var opts: u32 = 12; // bit 2 + sel=1 -> 256 KiB
++        // R46 default: 2-hop Direct RS+AG at >= 320 KiB (keeps 256 KiB sh16 & draft S2K8/S4K4 on 1-hop 2-rail; bit-exact FP32 rank-order sum!).
++        var opts: u32 = 28; // bit 2 + sel=3 -> 320 KiB
+         if (std.c.getenv("TF_TP_ROCE_RS")) |p| {
+             const s = std.mem.span(p);
+             if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) {
+                 opts = 0;
+             } else if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "192")) {
+                 opts = 4; // bit 2 + sel=0 -> 192 KiB
++            } else if (std.mem.eql(u8, s, "2") or std.mem.eql(u8, s, "256")) {
++                opts = 12; // bit 2 + sel=1 -> 256 KiB (legacy R19..R45)
+             } else if (std.mem.eql(u8, s, "3") or std.mem.eql(u8, s, "128")) {
+                 opts = 20; // bit 2 + sel=2 -> 128 KiB (legacy R18)
+             } else if (std.mem.eql(u8, s, "320")) {
+-                opts = 28; // bit 2 + sel=3 -> 320 KiB (R23: keeps 256 KiB sh16 & draft S2 1-hop 2-rail!)
++                opts = 28; // bit 2 + sel=3 -> 320 KiB
+             }
+         }
+         var capped = false;
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 2b7f01c0..c89d366f 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -34,16 +34,16 @@ pub const MARKOV_PARTS: usize = 96;
+ pub const MAX_STREAMS: usize = 8;
+ pub const MAX_ATTN_NCH: usize = 24;
+ pub const NUM_ATTN_BUCKETS: usize = 4;
+-pub const K_BUCKETS: usize = 3; // causal adaptive K in {4, 6, 8} (100% bit-exact when is_causal=true!)
++pub const K_BUCKETS: usize = 4; // causal adaptive K in {3, 4, 6, 8} (100% bit-exact when is_causal=true!)
+ pub const RMS_EPS: f32 = 1e-12;
+ pub const ROPE_THETA: f64 = 1_000_000.0;
+ 
+ pub fn quantizeK(req_k: usize) usize {
+-    return if (req_k <= 4) 4 else if (req_k <= 6) 6 else DRAFTS;
++    return if (req_k <= 3) 3 else if (req_k <= 4) 4 else if (req_k <= 6) 6 else DRAFTS;
+ }
+ 
+ pub fn kBucketOf(k: usize) usize {
+-    return if (k <= 4) 0 else if (k <= 6) 1 else 2;
++    return if (k <= 3) 0 else if (k <= 4) 1 else if (k <= 6) 2 else 3;
+ }
+ 
+ fn u(x: usize) u32 {
+@@ -1187,12 +1187,14 @@ pub const Drafter = struct {
+             } else {
+                 try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.recv_bf16, dr.part_bf16, S * K * 16, s.handle), "dspark top3 stats self");
+             }
+-            var rsa: Args = .{};
+-            rsa.add(dr.recv_bf16);
+-            rsa.add(row_stats_buf);
+-            rsa.add(ci(S * K));
+-            rsa.add(ci(world));
+-            try cuda.launch.launch(dr.f_reduce_row_stats_top3, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 64, .y = 1, .z = 1 } }, s, &rsa);
++            if (S > 4) {
++                var rsa: Args = .{};
++                rsa.add(dr.recv_bf16);
++                rsa.add(row_stats_buf);
++                rsa.add(ci(S * K));
++                rsa.add(ci(world));
++                try cuda.launch.launch(dr.f_reduce_row_stats_top3, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 64, .y = 1, .z = 1 } }, s, &rsa);
++            }
+         } else if (dr.markov_w2.is_q8) {
+             var rma: Args = .{};
+             rma.add(dr.base_logits);
+@@ -1599,6 +1601,10 @@ pub const Drafter = struct {
+         axb_conf: f32 = 0.5,
+     };
+ 
++    // R46: Contiguous 1,056-byte mirror of dr.q_logits + 32768..33824 (coalesces 4 tree-meta D2Hs -> 1, 0 B extra VRAM!)
++    const TREE_BLOB_OFF: usize = 32768;
++    const TREE_BLOB_BYTES: usize = 1056; // alts[+0..576], x1b[+768..800], k2_sib[+832..896], sib_conf[+960..1056]
++
+     const DraftStage = extern struct {
+         tok: [MAX_STREAMS]i64,
+         smeta: [MAX_STREAMS]SampleMeta,
+@@ -1608,10 +1614,7 @@ pub const Drafter = struct {
+         rs: [MAX_STREAMS * DRAFT_BLOCK]i32,
+         out_tok: [MAX_STREAMS * DRAFTS]i32,
+         out_conf: [MAX_STREAMS * DRAFTS]f32,
+-        out_alts: [MAX_STREAMS * 3]AltStep,
+-        out_x1b: [MAX_STREAMS]i32,
+-        out_k2_sib: [MAX_STREAMS * 2]i32,
+-        out_sib_conf: [MAX_STREAMS * 3]f32,
++        out_tree_blob: [TREE_BLOB_BYTES]u8 align(8),
+     };
+ 
+     pub fn draftAsync(dr: *Drafter, s: Stream, tokens: []const i64, pos0: []const u32, slots: []const u32, smeta: ?[]const SampleMeta, block_k: usize, want_out: bool, want_conf: bool) !usize {
+@@ -1690,14 +1693,8 @@ pub const Drafter = struct {
+         if (want_out) {
+             try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_tok, dr.out_drafts, S * K * 4, s.handle), "dspark out");
+             if (rm == 0 and dr.markov_w2.is_q8) {
+-                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_alts, dr.q_logits + 32768, S * 3 * @sizeOf(AltStep), s.handle), "dspark alts");
+-                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_x1b, dr.q_logits + 33536, S * 4, s.handle), "dspark x1b");
+-                if (S <= 4 and K >= 3) {
+-                    try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_k2_sib, dr.q_logits + 33600, 2 * S * 4, s.handle), "dspark k2sib");
+-                }
+-                if (dr.has_conf) {
+-                    try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_sib_conf, dr.q_logits + 33728, 3 * S * 4, s.handle), "dspark sibconf");
+-                }
++                const blob_len: usize = if (dr.has_conf) TREE_BLOB_BYTES else if (S <= 4 and K >= 3) (832 + 2 * S * 4) else (768 + S * 4);
++                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_tree_blob, dr.q_logits + TREE_BLOB_OFF, blob_len, s.handle), "dspark tree_blob");
+             }
+         }
+         if (want_conf and dr.has_conf) {
+@@ -1724,17 +1721,21 @@ pub const Drafter = struct {
+             }
+         }
+         if (out_alts) |oa| {
+-            @memcpy(oa[0 .. S * 3], st.out_alts[0 .. S * 3]);
++            const alts_ptr: [*]const AltStep = @ptrCast(@alignCast(&st.out_tree_blob[0]));
++            @memcpy(oa[0 .. S * 3], alts_ptr[0 .. S * 3]);
+         }
+         if (out_sib) |os| {
++            const x1b_ptr: [*]const i32 = @ptrCast(@alignCast(&st.out_tree_blob[768]));
++            const k2_ptr: [*]const i32 = @ptrCast(@alignCast(&st.out_tree_blob[832]));
++            const sc_ptr: [*]const f32 = @ptrCast(@alignCast(&st.out_tree_blob[960]));
+             for (0..S) |i| {
+                 os[i] = .{
+-                    .x1b = st.out_x1b[i],
+-                    .x1bc = if (S <= 4 and K >= 3) st.out_k2_sib[i] else -1,
+-                    .axb = if (S <= 4 and K >= 3) st.out_k2_sib[S + i] else -1,
+-                    .x1b_conf = if (dr.has_conf) st.out_sib_conf[i] else 0.5,
+-                    .x1bc_conf = if (dr.has_conf and S <= 4 and K >= 3) st.out_sib_conf[S + i] else 0.5,
+-                    .axb_conf = if (dr.has_conf and S <= 4 and K >= 3) st.out_sib_conf[2 * S + i] else 0.5,
++                    .x1b = x1b_ptr[i],
++                    .x1bc = if (S <= 4 and K >= 3) k2_ptr[i] else -1,
++                    .axb = if (S <= 4 and K >= 3) k2_ptr[S + i] else -1,
++                    .x1b_conf = if (dr.has_conf) sc_ptr[i] else 0.5,
++                    .x1bc_conf = if (dr.has_conf and S <= 4 and K >= 3) sc_ptr[S + i] else 0.5,
++                    .axb_conf = if (dr.has_conf and S <= 4 and K >= 3) sc_ptr[2 * S + i] else 0.5,
+                 };
+             }
+         }
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 99dcf8fc..f0b9b8fd 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -8036,9 +8036,10 @@ pub const Model = struct {
+ 
+     const DecodeStage = extern struct {
+         ids: [MAX_DECODE_ROWS]i64,
+-        pos: [MAX_DECODE_ROWS]i32,
+-        rope_pos: [MAX_DECODE_ROWS]i32,
+-        tree_mask: [MAX_DECODE_ROWS]u32,
++        // R46: 256-byte stride mirrors m.b.pos / +256 / +512 so 3 H2D memcpys coalesce into 1 (0 B extra VRAM!)
++        pos: [64]i32,
++        rope_pos: [64]i32,
++        tree_mask: [64]u32,
+         slot: [MAX_DECODE_ROWS]i32,
+         rules: [MAX_DECODE_ROWS]cuda.sample.Rule,
+         metas: [MAX_DECODE_ROWS]i32,
+@@ -8047,6 +8048,11 @@ pub const Model = struct {
+         out_tok: [MAX_DECODE_ROWS]u32,
+     };
+ 
++    comptime {
++        std.debug.assert(@offsetOf(DecodeStage, "rope_pos") - @offsetOf(DecodeStage, "pos") == 256);
++        std.debug.assert(@offsetOf(DecodeStage, "tree_mask") - @offsetOf(DecodeStage, "pos") == 512);
++    }
++
+     const PrefillStage = extern struct {
+         ids: [MAX_ROWS]i64,
+         r2u: [MAX_ROWS]i32,
+@@ -8105,9 +8111,7 @@ pub const Model = struct {
+             if (cur_slot_rows > max_slot_rows) max_slot_rows = cur_slot_rows;
+         }
+         try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.ids, &st.ids, rows.len * 8, s.handle), "ergo ids");
+-        try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos, &st.pos, rows.len * 4, s.handle), "ergo pos");
+-        try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos + 256, &st.rope_pos, rows.len * 4, s.handle), "ergo rope_pos");
+-        try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos + 512, &st.tree_mask, rows.len * 4, s.handle), "ergo tree_mask");
++        try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos, &st.pos, 512 + rows.len * 4, s.handle), "ergo pos+rope+mask");
+         try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.slot, &st.slot, rows.len * 4, s.handle), "ergo slot");
+ 
+         const ab = attnBucketOf(max_end);
+@@ -8129,9 +8133,7 @@ pub const Model = struct {
+                 try m.launchBody(s, rows.len, ab, null, 0, head_mode, dec_attn_mode);
+                 try s.synchronize();
+                 try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.ids, &st.ids, rows.len * 8, s.handle), "ergo ids");
+-                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos, &st.pos, rows.len * 4, s.handle), "ergo pos");
+-                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos + 256, &st.rope_pos, rows.len * 4, s.handle), "ergo rope_pos");
+-                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos + 512, &st.tree_mask, rows.len * 4, s.handle), "ergo tree_mask");
++                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos, &st.pos, 512 + rows.len * 4, s.handle), "ergo pos+rope+mask");
+                 try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.slot, &st.slot, rows.len * 4, s.handle), "ergo slot");
+                 try cuda.graph.beginCapture(s, .thread_local);
+                 var captured = false;
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index c6c018fa..28fbfd74 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -146,11 +146,11 @@ pub const Lanes = struct {
+     r44_last_dr_ms: f64 = 0.0,
+     draft_ms: f64 = 8.0,
+     shared_draft_ms: f64 = 8.0,
+-    draft_k_ms: [4][3]f64 = .{
+-        .{ 5.1, 5.5, 6.5 },
+-        .{ 5.7, 6.4, 6.6 },
+-        .{ 6.0, 6.7, 7.0 },
+-        .{ 6.2, 7.0, 7.2 },
++    draft_k_ms: [4][4]f64 = .{
++        .{ 4.9, 5.1, 5.5, 6.5 },
++        .{ 5.3, 5.7, 6.4, 6.6 },
++        .{ 5.6, 6.0, 6.7, 7.0 },
++        .{ 5.7, 6.2, 7.0, 7.2 },
+     },
+     conf_log: bool = false,
+     conf_cal: bool = false,
+@@ -161,9 +161,12 @@ pub const Lanes = struct {
+     plain_guard: bool = false,
+     adaptive_k: bool = true,
+     adaptive_k_samp: bool = true,
++    ak_k3: f32 = 3.2,
++    ak_s2_k3: f32 = 0.0,
+     ak_k4: f32 = 3.8,
+     ak_k6: f32 = 0.0,
+     ak_c1: bool = true,
++    ak_c1_k3: f32 = 0.0,
+     ak_c1_k4: f32 = 2.6,
+     ak_c1_k6: f32 = 4.5,
+     ak_snap_min: u32 = 4,
+@@ -245,7 +248,8 @@ pub const Lanes = struct {
+     sh_conf_pred: [dspark.DRAFTS]f64 = @splat(0.0),
+     sh_conf_hit: [dspark.DRAFTS]u64 = @splat(0),
+     sh_conf_n: [dspark.DRAFTS]u64 = @splat(0),
+-    sh_k_cnt: [3]u64 = @splat(0),
++    sh_k_cnt: [4]u64 = @splat(0),
++    sh_k3_need: u64 = 0,
+     sh_qg_sum: f64 = 0.0,
+     sh_qg_cnt: u64 = 0,
+     draft_pending: bool = false,
+@@ -677,8 +681,8 @@ pub const Lanes = struct {
+             const ds_pos1k = [4]u32{ 1024, 1024, 1024, 1024 };
+             const ds_pos5k = [4]u32{ 5000, 5000, 5000, 5000 };
+             const ds_slots = [4]u32{ 0, 1, 2, 3 };
+-            // Pre-capture ALL S=1..4 x (64, 256, 1k, 5k) x causal K in {4, 6, 8} graphs FIRST so zero mid-request stalls occur!
+-            const k_list = if (e.dr.?.is_causal) [_]usize{ 4, 6, dspark.DRAFTS } else [_]usize{ dspark.DRAFTS, dspark.DRAFTS, dspark.DRAFTS };
++            // Pre-capture ALL S=1..4 x (64, 256, 1k, 5k) x causal K in {3, 4, 6, 8} graphs FIRST so zero mid-request stalls occur!
++            const k_list = if (e.dr.?.is_causal) [_]usize{ 3, 4, 6, dspark.DRAFTS } else [_]usize{ dspark.DRAFTS, dspark.DRAFTS, dspark.DRAFTS, dspark.DRAFTS };
+             var rej_smeta: [4]dspark.SampleMeta = @splat(.{ .seed = 42, .inv_t = 1.0, .pos0 = 64, .flags = 2, .tail_margin = 10.0 });
+             for (1..max_s_time + 1) |ns| {
+                 for (k_list, 0..) |bk, ki| {
+@@ -699,15 +703,15 @@ pub const Lanes = struct {
+             var draft_k6_ms: f64 = 0.0;
+             var s2_k4_ms: f64 = 0.0;
+             if (e.dr.?.is_causal) {
+-                const ks = [_]usize{ 4, 6, dspark.DRAFTS };
++                const ks = [_]usize{ 3, 4, 6, dspark.DRAFTS };
+                 const cal_p: u32 = l.dspark_cal_pos;
+                 const ds_pos_cal = [4]u32{ cal_p, cal_p, cal_p, cal_p };
+                 for (1..max_s_time + 1) |ns_k| {
+-                    // Interleaved raw unclamped K={4,6,8} timings on matched tokens across S=1..4 at live bucket cal_p (default pos=256)!
++                    // Interleaved raw unclamped K={3,4,6,8} timings on matched tokens across S=1..4 at live bucket cal_p (default pos=256)!
+                     for (ks) |bk| {
+                         for (0..3) |_| try e.draft(ds_toks[0..ns_k], ds_pos_cal[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
+                     }
+-                    var km: [3][9]f64 = undefined;
++                    var km: [4][9]f64 = undefined;
+                     for (0..9) |i| {
+                         ds_toks[0] = @intCast(2000 + 7919 * i + 131 * ns_k);
+                         for (ks, 0..) |bk, ki| {
+@@ -716,18 +720,18 @@ pub const Lanes = struct {
+                             km[ki][i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+                         }
+                     }
+-                    for (0..3) |ki| {
++                    for (0..4) |ki| {
+                         std.mem.sort(f64, &km[ki], {}, std.sort.asc(f64));
+                         l.draft_k_ms[ns_k - 1][ki] = 0.2 * (km[ki][2] + km[ki][3] + km[ki][4] + km[ki][5] + km[ki][6]);
+                     }
+-                    draft_s_ms[ns_k - 1] = l.draft_k_ms[ns_k - 1][2];
++                    draft_s_ms[ns_k - 1] = l.draft_k_ms[ns_k - 1][3];
+                     if (ns_k == 1) {
+-                        draft_k4_ms = l.draft_k_ms[0][0];
+-                        draft_k6_ms = l.draft_k_ms[0][1];
++                        draft_k4_ms = l.draft_k_ms[0][1];
++                        draft_k6_ms = l.draft_k_ms[0][2];
+                     } else if (ns_k == 2) {
+-                        s2_k4_ms = l.draft_k_ms[1][0];
++                        s2_k4_ms = if (l.ak_s2_k3 > 0.0) (0.5 * l.draft_k_ms[1][0] + 0.5 * l.draft_k_ms[1][1]) else l.draft_k_ms[1][1];
+                     }
+-                    std.log.info("ergo dspark causal K costs (S{d}, pos={d}, raw): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, cal_p, l.draft_k_ms[ns_k - 1][0], l.draft_k_ms[ns_k - 1][1], l.draft_k_ms[ns_k - 1][2] });
++                    std.log.info("ergo dspark causal K costs (S{d}, pos={d}, raw): K3={d:.2} K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, cal_p, l.draft_k_ms[ns_k - 1][0], l.draft_k_ms[ns_k - 1][1], l.draft_k_ms[ns_k - 1][2], l.draft_k_ms[ns_k - 1][3] });
+                 }
+                 // Reference log at pos=1024 (bucket 2) for S=1, 2, 4 K=4, 8 (already warmed -> 0 extra graphs!)
+                 for ([_]usize{ 1, 2, 4 }) |ns_ref| {
+@@ -763,7 +767,7 @@ pub const Lanes = struct {
+                     }
+                     std.mem.sort(f64, &sm, {}, std.sort.asc(f64));
+                     draft_s_ms[ns - 1] = sm[sm.len / 2];
+-                    l.draft_k_ms[ns - 1] = .{ draft_s_ms[ns - 1], draft_s_ms[ns - 1], draft_s_ms[ns - 1] };
++                    l.draft_k_ms[ns - 1] = .{ draft_s_ms[ns - 1], draft_s_ms[ns - 1], draft_s_ms[ns - 1], draft_s_ms[ns - 1] };
+                 }
+             }
+             l.draft_ms = if (l.adaptive_k_samp and e.dr.?.is_causal and l.ak_c1 and draft_k4_ms > 0.0 and draft_k6_ms > 0.0)
+@@ -1287,7 +1291,9 @@ pub const Lanes = struct {
+                     reached_leaf = (acc == n_drafts);
+                 }
+                 if (is_samp) {
+-                    const full_accept = if (w_is_tree) (reached_leaf and acc >= l.ak_snap_min) else (acc == n_drafts and n_drafts >= l.ak_snap_min);
++                    // R46: Allow K=3 rounds (lane.nheld==3) to snap back on 3/3 full acceptance so bursts never get trapped in K=3!
++                    const eff_snap_min: u32 = if (lane.nheld == 3) 3 else l.ak_snap_min;
++                    const full_accept = if (w_is_tree) (reached_leaf and acc >= eff_snap_min) else (acc == n_drafts and n_drafts >= eff_snap_min);
+                     if (full_accept) {
+                         lane.ema_held = @floatFromInt(dspark.DRAFTS);
+                     } else {
+@@ -1317,6 +1323,7 @@ pub const Lanes = struct {
+                 }
+                 if (l.r24_log and is_samp) {
+                     l.sh_rounds += 1;
++                    if (windows.len >= 2 and n_drafts >= 4) l.sh_k3_need += 1;
+                     l.sh_rows_sum += nr;
+                     l.sh_comm_sum += acc + 1;
+                     if (w_is_tree) {
+@@ -1404,7 +1411,7 @@ pub const Lanes = struct {
+                         const ch1 = if (l.sh_conf_n[1] > 0) @as(f64, @floatFromInt(l.sh_conf_hit[1])) / @as(f64, @floatFromInt(l.sh_conf_n[1])) else 0.0;
+                         const cp2 = if (l.sh_conf_n[2] > 0) l.sh_conf_pred[2] / @as(f64, @floatFromInt(l.sh_conf_n[2])) else 0.0;
+                         const ch2 = if (l.sh_conf_n[2] > 0) @as(f64, @floatFromInt(l.sh_conf_hit[2])) / @as(f64, @floatFromInt(l.sh_conf_n[2])) else 0.0;
+-                        std.log.info("ergo r26: n={d} tree={d} sib_hit={d} rows={d:.2} comm={d:.3} | A={d:.1}% X1={d:.1}% X2={d:.1}% AB={d:.1}% AX={d:.1}% ABX={d:.1}% | X1B={d:.2}/{d:.2}({d}) X1BC={d:.2}/{d:.2}({d}) AXB={d:.2}/{d:.2}({d}) | qs=[{d:.0}%({d}),{d:.0}%({d}),{d:.0}%({d}),{d:.0}%({d})] | K=[{d},{d},{d}] qg={d:.3}", .{
++                        std.log.info("ergo r26: n={d} tree={d} sib_hit={d} rows={d:.2} comm={d:.3} | A={d:.1}% X1={d:.1}% X2={d:.1}% AB={d:.1}% AX={d:.1}% ABX={d:.1}% | X1B={d:.2}/{d:.2}({d}) X1BC={d:.2}/{d:.2}({d}) AXB={d:.2}/{d:.2}({d}) | qs=[{d:.0}%({d}),{d:.0}%({d}),{d:.0}%({d}),{d:.0}%({d})] | qg={d:.3}", .{
+                             l.sh_rounds,
+                             l.sh_tree_rounds,
+                             l.sh_tree_sib_hits,
+@@ -1420,10 +1427,11 @@ pub const Lanes = struct {
+                             x1bc_p, x1bc_h, l.sh_x1b_ver,
+                             axb_p, axb_h, l.sh_ax_ver,
+                             q0r, l.sh_qs_n[0], q1r, l.sh_qs_n[1], q2r, l.sh_qs_n[2], q3r, l.sh_qs_n[3],
+-                            l.sh_k_cnt[0], l.sh_k_cnt[1], l.sh_k_cnt[2], qg_avg,
++                            qg_avg,
+                         });
+-                        std.log.info("ergo r36_conf: conf0={d:.3}/{d:.3}({d}) conf1={d:.3}/{d:.3}({d}) conf2={d:.3}/{d:.3}({d})", .{
++                        std.log.info("ergo r36_conf: conf0={d:.3}/{d:.3}({d}) conf1={d:.3}/{d:.3}({d}) conf2={d:.3}/{d:.3}({d}) | K=[{d},{d},{d},{d}] k4+={d}", .{
+                             cp0, ch0, l.sh_conf_n[0], cp1, ch1, l.sh_conf_n[1], cp2, ch2, l.sh_conf_n[2],
++                            l.sh_k_cnt[0], l.sh_k_cnt[1], l.sh_k_cnt[2], l.sh_k_cnt[3], l.sh_k3_need,
+                         });
+                         if (l.e.nuc_fast_rounds > 0) {
+                             std.log.info("ergo nuc_fast: fb_rounds={d}/{d} ({d:.2}%) fb_rows={d}/{d} ({d:.2}%)", .{
+@@ -1815,10 +1823,15 @@ pub const Lanes = struct {
+             const p0: u32 = @intCast(r.position - 1);
+             const srule = cuda.sample.ruleFor(r.stream.sampling);
+             if (l.adaptive_k_samp and dr.is_causal and srule != null and lane.has_verified) {
+-                // R40: Conservative C=1 adaptive K (ak_c1_k4=2.6, ak_c1_k6=4.5) saves ~0.5-0.9ms/round on low-conf prose
+-                // while snapping straight back to K=8 on high-conf bursts!
+-                const cap_k: u32 = if (requests.len >= 2 and lane.ema_held <= l.ak_k4)
++                // R40/R46: Adaptive causal K in {3, 4, 6, 8} (S>=3 K3 drops M=16->12, 256->192 KiB AR, skips k=3 Markov, keeps full depth-3 tree!)
++                const cap_k: u32 = if (requests.len >= 3 and l.ak_k3 > 0.0 and lane.ema_held <= l.ak_k3)
++                    3
++                else if (requests.len == 2 and l.ak_s2_k3 > 0.0 and lane.ema_held <= l.ak_s2_k3)
++                    3
++                else if (requests.len >= 2 and lane.ema_held <= l.ak_k4)
+                     4
++                else if (requests.len == 1 and l.ak_c1 and l.ak_c1_k3 > 0.0 and lane.ema_held <= l.ak_c1_k3)
++                    3
+                 else if (requests.len == 1 and l.ak_c1 and l.ak_c1_k4 > 0.0 and lane.ema_held <= l.ak_c1_k4)
+                     4
+                 else if (requests.len == 1 and l.ak_c1 and l.ak_c1_k6 > 0.0 and lane.ema_held <= l.ak_c1_k6)
+@@ -1887,7 +1900,7 @@ pub const Lanes = struct {
+         }
+         const K = try l.e.draftAsync(toks[0..batch.len], pos0[0..batch.len], sl[0..batch.len], smeta[0..batch.len], max_req, true, true, relocs);
+         if (l.r24_log) {
+-            const kb: usize = if (K <= 4) 0 else if (K <= 6) 1 else 2;
++            const kb: usize = dspark.kBucketOf(K);
+             l.sh_k_cnt[kb] += 1;
+         }
+         if (allow_async) {
+@@ -2026,9 +2039,12 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .plain_guard = envBoolDefault("TF_ERGO_PLAIN_GUARD", false),
+             .adaptive_k = envBoolDefault("TF_ERGO_DSPARK_ADAPTIVE_K", true),
+             .adaptive_k_samp = envBoolDefault("TF_ERGO_DSPARK_ADAPTIVE_K_SAMP", true),
++            .ak_k3 = envFloatDefault("TF_ERGO_DSPARK_AK_K3", 3.2),
++            .ak_s2_k3 = envFloatDefault("TF_ERGO_DSPARK_AK_S2_K3", 0.0),
+             .ak_k4 = envFloatDefault("TF_ERGO_DSPARK_AK_K4", 3.8),
+             .ak_k6 = envFloatDefault("TF_ERGO_DSPARK_AK_K6", 0.0),
+             .ak_c1 = envBoolDefault("TF_ERGO_DSPARK_AK_C1", true),
++            .ak_c1_k3 = envFloatDefault("TF_ERGO_DSPARK_AK_C1_K3", 0.0),
+             .ak_c1_k4 = envFloatDefault("TF_ERGO_DSPARK_AK_C1_K4", 2.6),
+             .ak_c1_k6 = envFloatDefault("TF_ERGO_DSPARK_AK_C1_K6", 4.5),
+             .ak_snap_min = @intFromFloat(@max(2.0, @min(8.0, envFloatDefault("TF_ERGO_DSPARK_AK_SNAP", 4.0)))),

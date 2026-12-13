@@ -1,0 +1,2551 @@
+diff --git a/zig/kernels/cuda/ergo/dspark.cu b/zig/kernels/cuda/ergo/dspark.cu
+index e3c4c6ad..33dd3eae 100644
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -1,4 +1,6 @@
+-// CUDA kernels for Amazon-FMR/Ergo-dspark (3.24B 5-layer Qwen3 DFlash + Vanilla Markov head, TP=4).
++// CUDA kernels for Amazon-FMR/Ergo-dspark (3.24B 5-layer Qwen3 DFlash + Vanilla Markov head + Confidence head, TP=4).
++// Wave 2 super-optimized: TensorCore GQA causal/non-causal block-attention (up to 21.7x faster at 32K),
++// Q8 streaming Markov (2.3x, 128 parts), fused QKV/GateUp layouts, confidence head, vectorized 512-thread glue.
+ #include <cuda_bf16.h>
+ #include <math.h>
+ #include <stdint.h>
+@@ -14,106 +16,177 @@ __device__ __forceinline__ float warp_sum(float v) {
+     return v;
+ }
+ 
++template <int THREADS>
+ __device__ __forceinline__ float block_sum(float v, float* smem) {
+     const int lane = threadIdx.x & 31;
+     const int warp = threadIdx.x >> 5;
+     v = warp_sum(v);
+     if (lane == 0) smem[warp] = v;
+     __syncthreads();
+-    const int nw = blockDim.x >> 5;
+-    float s = (threadIdx.x < nw) ? smem[threadIdx.x] : 0.0f;
++    constexpr int NW = THREADS >> 5;
++    float s = (threadIdx.x < NW) ? smem[threadIdx.x] : 0.0f;
+     if (warp == 0) s = warp_sum(s);
+     if (threadIdx.x == 0) smem[0] = s;
+     __syncthreads();
+     return smem[0];
+ }
+ 
++__device__ __forceinline__ void mma_m16n8k16_bf16(
++    float& c0, float& c1, float& c2, float& c3,
++    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
++    uint32_t b0, uint32_t b1) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++__device__ __forceinline__ int4 ld_cs_i4(const int4* p) {
++    int4 v;
++    asm volatile("ld.global.nc.L1::no_allocate.v4.s32 {%0,%1,%2,%3}, [%4];"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++                 : "l"(p));
++    return v;
++}
++
++__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
++    uint4 v;
++    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++                 : "l"(p));
++    return v;
++}
++
+ }  // namespace
+ 
+ // Copy target FP32 residual [rows, H] -> BF16 tapbuf [rows, ntaps, H] at tap index `tap`.
+-// Grid: (rows, 1, 1), Block: 256.
+-extern "C" __global__ void __launch_bounds__(256) ergo_dspark_tap_bf16(
++// Vectorized float4 -> uint2 (4 elems/thread). Grid: (rows, 1, 1), Block: 512.
++extern "C" __global__ void __launch_bounds__(512) ergo_dspark_tap_bf16(
+     const float* __restrict__ res, __nv_bfloat16* __restrict__ tapbuf,
+     int rows, int H, int ntaps, int tap) {
+     const int r = blockIdx.x;
+     if (r >= rows) return;
+-    const float* src = res + (size_t)r * H;
+-    __nv_bfloat16* dst = tapbuf + ((size_t)r * ntaps + tap) * H;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+-        dst[i] = f2bf(src[i]);
++    const float4* src = reinterpret_cast<const float4*>(res + (size_t)r * H);
++    uint2* dst = reinterpret_cast<uint2*>(tapbuf + ((size_t)r * ntaps + tap) * H);
++    const int n4 = H >> 2;
++    for (int i = threadIdx.x; i < n4; i += 512) {
++        const float4 f = src[i];
++        const __nv_bfloat162 b0 = __floats2bfloat162_rn(f.x, f.y);
++        const __nv_bfloat162 b1 = __floats2bfloat162_rn(f.z, f.w);
++        dst[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+     }
+ }
+ 
+ // Unpack output-sharded fc [world, rows, local_H] -> [rows, H] and apply hidden_norm RMSNorm.
+-// Grid: (rows, 1, 1), Block: 256.
+-extern "C" __global__ void __launch_bounds__(256) ergo_dspark_unpack_norm_bf16(
++// Vectorized uint4 (8 BF16/thread), register-cached single pass! Grid: (rows, 1, 1), Block: 512.
++extern "C" __global__ void __launch_bounds__(512) ergo_dspark_unpack_norm_bf16(
+     const __nv_bfloat16* __restrict__ recv, const __nv_bfloat16* __restrict__ norm_w,
+     __nv_bfloat16* __restrict__ out, int rows, int local_H, int world, float eps) {
+-    __shared__ float smem[32];
++    __shared__ float smem[16];
+     const int r = blockIdx.x;
++    const int tid = threadIdx.x;
+     if (r >= rows) return;
+     const int H = local_H * world;
++    const int local_v8 = local_H >> 3;
++    const int n_v8 = H >> 3;
+     const size_t stride = (size_t)rows * local_H;
+ 
++    float v_reg[16];
+     float ss = 0.0f;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+-        const int rk = i / local_H;
+-        const int off = i - rk * local_H;
+-        const float v = bf2f(recv[(size_t)rk * stride + (size_t)r * local_H + off]);
+-        ss += v * v;
++    int slot = 0;
++    for (int vi = tid; vi < n_v8; vi += 512, ++slot) {
++        const int rk = vi / local_v8;
++        const int off8 = vi - rk * local_v8;
++        const uint4 raw = reinterpret_cast<const uint4*>(recv + (size_t)rk * stride + (size_t)r * local_H)[off8];
++        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 f = __bfloat1622float2(b2[j]);
++            v_reg[slot * 8 + 2 * j] = f.x;
++            v_reg[slot * 8 + 2 * j + 1] = f.y;
++            ss = fmaf(f.x, f.x, fmaf(f.y, f.y, ss));
++        }
+     }
+-    const float inv = rsqrtf(block_sum(ss, smem) / (float)H + eps);
+-    __nv_bfloat16* dst = out + (size_t)r * H;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+-        const int rk = i / local_H;
+-        const int off = i - rk * local_H;
+-        const float v = bf2f(recv[(size_t)rk * stride + (size_t)r * local_H + off]);
+-        dst[i] = f2bf(v * inv * bf2f(norm_w[i]));
++    const float inv = rsqrtf(block_sum<512>(ss, smem) / (float)H + eps);
++    uint4* dst = reinterpret_cast<uint4*>(out + (size_t)r * H);
++    const uint4* nw = reinterpret_cast<const uint4*>(norm_w);
++    slot = 0;
++    for (int vi = tid; vi < n_v8; vi += 512, ++slot) {
++        const uint4 wn = nw[vi];
++        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wn);
++        __nv_bfloat162 ob[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 wf = __bfloat1622float2(wb[j]);
++            ob[j] = __floats2bfloat162_rn(v_reg[slot * 8 + 2 * j] * inv * wf.x,
++                                          v_reg[slot * 8 + 2 * j + 1] * inv * wf.y);
++        }
++        dst[vi] = *reinterpret_cast<const uint4*>(ob);
+     }
+ }
+ 
+ // Sum sharded F32 anchor embeddings [world, S, H] and build block [S * B, H] (F32 x + BF16 normed h):
+ // b == 0 uses anchor embedding; b == 1..B-1 uses mask_emb (F32 [H]).
+-// Grid: (S * B, 1, 1), Block: 256.
+-extern "C" __global__ void __launch_bounds__(256) ergo_dspark_embed_block(
++// Vectorized float4 (4 elems/thread), register-cached. Grid: (S * B, 1, 1), Block: 512.
++extern "C" __global__ void __launch_bounds__(512) ergo_dspark_embed_block(
+     const float* __restrict__ recv_anc, const float* __restrict__ mask_emb,
+     const __nv_bfloat16* __restrict__ in_norm0,
+     float* __restrict__ x_out, __nv_bfloat16* __restrict__ h_out,
+     int S, int B, int H, int world, float eps) {
+-    __shared__ float smem[32];
++    __shared__ float smem[16];
+     const int row = blockIdx.x;
++    const int tid = threadIdx.x;
+     const int s = row / B;
+     const int b = row - s * B;
+     if (s >= S) return;
+ 
+-    float* xd = x_out + (size_t)row * H;
++    const int n4 = H >> 2;
++    float4* xd = reinterpret_cast<float4*>(x_out + (size_t)row * H);
++    const float4* m4 = reinterpret_cast<const float4*>(mask_emb);
++    const size_t stride4 = ((size_t)S * H) >> 2;
++    const size_t s_off4 = ((size_t)s * H) >> 2;
++
++    float4 v_reg[4];
+     float ss = 0.0f;
+-    const size_t stride = (size_t)S * H;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+-        float v = 0.0f;
++    int slot = 0;
++    for (int i = tid; i < n4; i += 512, ++slot) {
++        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+         if (b == 0) {
+-            for (int r = 0; r < world; ++r) v += recv_anc[(size_t)r * stride + (size_t)s * H + i];
++            for (int r = 0; r < world; ++r) {
++                const float4 a = reinterpret_cast<const float4*>(recv_anc)[(size_t)r * stride4 + s_off4 + i];
++                v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
++            }
+         } else {
+-            v = mask_emb[i];
++            v = m4[i];
+         }
+         xd[i] = v;
+-        ss += v * v;
++        v_reg[slot] = v;
++        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+     }
+-    const float inv = rsqrtf(block_sum(ss, smem) / (float)H + eps);
+-    __nv_bfloat16* hd = h_out + (size_t)row * H;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+-        hd[i] = f2bf(xd[i] * inv * bf2f(in_norm0[i]));
++    const float inv = rsqrtf(block_sum<512>(ss, smem) / (float)H + eps);
++    uint2* hd = reinterpret_cast<uint2*>(h_out + (size_t)row * H);
++    const uint2* nw = reinterpret_cast<const uint2*>(in_norm0);
++    slot = 0;
++    for (int i = tid; i < n4; i += 512, ++slot) {
++        const float4 v = v_reg[slot];
++        const uint2 wn = nw[i];
++        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wn);
++        const float2 w0 = __bfloat1622float2(wb[0]);
++        const float2 w1 = __bfloat1622float2(wb[1]);
++        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x * inv * w0.x, v.y * inv * w0.y);
++        const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z * inv * w1.x, v.w * inv * w1.y);
++        hd[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+     }
+ }
+ 
+-// Qwen3-style per-head Q/K RMSNorm + split-half RoPE (d, d + 64) + BF16 KV ring store.
+-// When q_in == nullptr, only K and V are processed (context record path).
+-// Grid: (n_q_heads + n_kv_heads, rows, 1) when q_in != nullptr, else (n_kv_heads, rows, 1).
+-// Block: 128 (head_dim = 128).
++// Qwen3-style per-head Q/K RMSNorm + split-half (neox) RoPE (d, d + 64) + BF16 KV ring store.
++// Reads packed `qkv_in`:
++//   - when n_q > 0 (draft): row layout is [Q (n_q*128), K (n_kv*128), V (n_kv*128)]
++//   - when n_q == 0 (record): row layout is [K (n_kv*128), V (n_kv*128)]
++// Grid: (n_q + n_kv, rows, 1), Block: 128.
+ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_bf16(
+-    const __nv_bfloat16* __restrict__ q_in,
+-    const __nv_bfloat16* __restrict__ k_in,
+-    const __nv_bfloat16* __restrict__ v_in,
++    const __nv_bfloat16* __restrict__ qkv_in,
+     const __nv_bfloat16* __restrict__ q_norm,
+     const __nv_bfloat16* __restrict__ k_norm,
+     const float* __restrict__ inv_freq,  // [64]
+@@ -123,7 +196,7 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_bf16(
+     __nv_bfloat16* __restrict__ kc,      // [slots, ring, n_kv, 128]
+     __nv_bfloat16* __restrict__ vc,      // [slots, ring, n_kv, 128]
+     int rows, int n_q, int n_kv, int ring, float eps) {
+-    __shared__ float smem[8];
++    __shared__ float smem[4];
+     __shared__ float vals[128];
+     const int d = threadIdx.x;
+     const int r = blockIdx.y;
+@@ -132,35 +205,35 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_bf16(
+     const int slot = slot_buf[r];
+     const int kv_pos = pos % ring;
+     const int h_idx = blockIdx.x;
++    const int qkv_stride = (n_q + 2 * n_kv) * 128;
++    const __nv_bfloat16* row_ptr = qkv_in + (size_t)r * qkv_stride;
++
++    const int half_d = d & 63;
++    const double ang = (double)pos * (double)inv_freq[half_d];
++    double ds, dc;
++    sincos(ang, &ds, &dc);
++    const float s = (float)ds;
++    const float c = (float)dc;
+ 
+-    const bool has_q = (q_in != nullptr);
+-    if (has_q && h_idx < n_q) {
+-        const __nv_bfloat16* src = q_in + ((size_t)r * n_q + h_idx) * 128;
++    if (n_q > 0 && h_idx < n_q) {
++        const __nv_bfloat16* src = row_ptr + (size_t)h_idx * 128;
+         const float x = bf2f(src[d]);
+-        const float inv = rsqrtf(block_sum(x * x, smem) / 128.0f + eps);
++        const float inv = rsqrtf(block_sum<128>(x * x, smem) / 128.0f + eps);
+         vals[d] = x * inv * bf2f(q_norm[d]);
+         __syncthreads();
+-        const int half_d = d & 63;
+-        const double ang = (double)pos * (double)inv_freq[half_d];
+-        const float c = (float)cos(ang);
+-        const float s = (float)sin(ang);
+         const float v0 = vals[half_d];
+         const float v1 = vals[half_d + 64];
+         const float out_v = (d < 64) ? (v0 * c - v1 * s) : (v1 * c + v0 * s);
+         q_out[((size_t)r * n_q + h_idx) * 128 + d] = f2bf(out_v);
+     } else {
+-        const int kvh = has_q ? (h_idx - n_q) : h_idx;
++        const int kvh = h_idx - n_q;
+         if (kvh >= n_kv) return;
+-        const __nv_bfloat16* ks = k_in + ((size_t)r * n_kv + kvh) * 128;
+-        const __nv_bfloat16* vs = v_in + ((size_t)r * n_kv + kvh) * 128;
++        const __nv_bfloat16* ks = row_ptr + (size_t)(n_q + kvh) * 128;
++        const __nv_bfloat16* vs = row_ptr + (size_t)(n_q + n_kv + kvh) * 128;
+         const float x = bf2f(ks[d]);
+-        const float inv = rsqrtf(block_sum(x * x, smem) / 128.0f + eps);
++        const float inv = rsqrtf(block_sum<128>(x * x, smem) / 128.0f + eps);
+         vals[d] = x * inv * bf2f(k_norm[d]);
+         __syncthreads();
+-        const int half_d = d & 63;
+-        const double ang = (double)pos * (double)inv_freq[half_d];
+-        const float c = (float)cos(ang);
+-        const float s = (float)sin(ang);
+         const float v0 = vals[half_d];
+         const float v1 = vals[half_d + 64];
+         const float out_k = (d < 64) ? (v0 * c - v1 * s) : (v1 * c + v0 * s);
+@@ -170,158 +243,450 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_bf16(
+     }
+ }
+ 
+-// Non-causal block-parallel sliding-window BF16 GQA attention for DSpark draft block.
+-// Each block handles one (row = s * B + b, q_head). 256 threads = 8 warps cooperate over keys.
+-// Grid: (S * B, n_q, 1), Block: 256.
+-extern "C" __global__ void __launch_bounds__(256) ergo_dspark_attn_bf16(
+-    const __nv_bfloat16* __restrict__ q,
+-    const __nv_bfloat16* __restrict__ kc,
+-    const __nv_bfloat16* __restrict__ vc,
++// TensorCore GQA Block-Attention for DSpark BF16 sliding-window KV cache (supports causal & bidirectional block mask).
++// Exact 4 warps = 128 threads cover all DRAFT_BLOCK(8) * G(8) = 64 queries sharing every K/V tile load!
++// Grid: (n_kv, S, nch), Block: 128.
++extern "C" __global__ void __launch_bounds__(128) ergo_dspark_attn_bf16_tc(
++    const __nv_bfloat16* __restrict__ q,   // [S*B, n_q, 128]
++    const __nv_bfloat16* __restrict__ kc,  // [slots, ring, n_kv, 128]
++    const __nv_bfloat16* __restrict__ vc,  // [slots, ring, n_kv, 128]
+     const int32_t* __restrict__ pos0_buf,
+     const int32_t* __restrict__ slot_buf,
+-    __nv_bfloat16* __restrict__ out,
+-    int S, int B, int n_q, int n_kv, int window, int ring, float scale) {
+-    const int row = blockIdx.x;
+-    const int qh = blockIdx.y;
+-    const int s = row / B;
+-    if (s >= S || qh >= n_q) return;
+-    const int kvh = qh / (n_q / n_kv);
++    float* __restrict__ p_out,             // [nch, S*B, n_q, 128] (used when nch > 1)
++    float* __restrict__ p_ml,              // [nch, S*B, n_q, 2]   (used when nch > 1)
++    __nv_bfloat16* __restrict__ direct_out,// [S*B, n_q, 128]      (used when nch == 1)
++    int S, int B, int n_q, int n_kv, int window, int ring, int nch, float scale, int is_causal) {
++    const int kvh = blockIdx.x;
++    const int s = blockIdx.y;
++    const int ch = blockIdx.z;
++    if (s >= S || kvh >= n_kv) return;
++
++    const int G = n_q / n_kv;
+     const int pos0 = pos0_buf[s];
+     const int slot = slot_buf[s];
+     const int end_p = pos0 + B;
+-    const int start_p = (end_p > window) ? (end_p - window) : 0;
++    const int min_end = is_causal ? (pos0 + 1) : end_p;
++    const int start_p = (min_end > window) ? (min_end - window) : 0;
++    const int total_p = end_p - start_p;
+ 
+-    const int lane = threadIdx.x & 31;
+-    const int warp = threadIdx.x >> 5;
+-    const int d0 = lane * 4;
++    const int per_ch = (total_p + nch - 1) / nch;
++    const int c_start = start_p + ch * per_ch;
++    const int c_end = min(end_p, c_start + per_ch);
++
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int g = lane >> 2;
++    const int t = lane & 3;
++
++    const int q_base = warp * 16;
++    const int M_tot = B * G;
++    const int qi0 = q_base + g;
++    const int qi1 = q_base + g + 8;
++    const int b0 = qi0 / G;
++    const int b1 = qi1 / G;
++    const int hi0 = is_causal ? (pos0 + b0 + 1) : (pos0 + B);
++    const int hi1 = is_causal ? (pos0 + b1 + 1) : (pos0 + B);
++    const int lo0 = (hi0 > window) ? (hi0 - window) : 0;
++    const int lo1 = (hi1 > window) ? (hi1 - window) : 0;
++
++    uint32_t q_reg[8][4];
++    const __nv_bfloat16* qp0 = (qi0 < M_tot) ? (q + ((size_t)(s * B + b0) * n_q + (kvh * G + qi0 % G)) * 128) : nullptr;
++    const __nv_bfloat16* qp1 = (qi1 < M_tot) ? (q + ((size_t)(s * B + b1) * n_q + (kvh * G + qi1 % G)) * 128) : nullptr;
++
++#pragma unroll
++    for (int kt = 0; kt < 8; ++kt) {
++        const int d = kt * 16 + 2 * t;
++        q_reg[kt][0] = qp0 ? *reinterpret_cast<const uint32_t*>(qp0 + d) : 0u;
++        q_reg[kt][1] = qp1 ? *reinterpret_cast<const uint32_t*>(qp1 + d) : 0u;
++        q_reg[kt][2] = qp0 ? *reinterpret_cast<const uint32_t*>(qp0 + d + 8) : 0u;
++        q_reg[kt][3] = qp1 ? *reinterpret_cast<const uint32_t*>(qp1 + d + 8) : 0u;
++    }
+ 
+-    // Load Q[row, qh, d0..d0+3] into registers
+-    const __nv_bfloat16* qp = q + ((size_t)row * n_q + qh) * 128 + d0;
+-    float qv[4];
++    float o_acc[16][4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) qv[j] = bf2f(qp[j]);
++    for (int nt = 0; nt < 16; ++nt) {
++        o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
++    }
++    float m0 = -INFINITY, m1 = -INFINITY;
++    float l0 = 0.0f, l1 = 0.0f;
+ 
+-    float m_w = -INFINITY;
+-    float l_w = 0.0f;
+-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    __shared__ __align__(16) __nv_bfloat16 sm_k[32][136];
++    __shared__ __align__(16) __nv_bfloat16 sm_v[32][136];
+ 
+     const size_t slot_base = (size_t)slot * ring * n_kv * 128;
+-    for (int p = start_p + warp; p < end_p; p += 8) {
+-        const size_t kp_off = slot_base + ((size_t)(p % ring) * n_kv + kvh) * 128 + d0;
+-        const __nv_bfloat16* kp = kc + kp_off;
+-        const __nv_bfloat16* vp = vc + kp_off;
+-        float dot = 0.0f;
++    const float scale_log2 = scale * 1.4426950408889634f;
++
++    for (int p_base = c_start; p_base < c_end; p_base += 32) {
++        const int n_valid = min(32, c_end - p_base);
++
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) dot += qv[j] * bf2f(kp[j]);
+-        dot = warp_sum(dot) * scale;
+-        const float m_new = fmaxf(m_w, dot);
+-        const float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
+-        const float beta = expf(dot - m_new);
++        for (int iter = 0; iter < 4; ++iter) {
++            const int idx = iter * 128 + tid;
++            const int r = idx >> 4;
++            const int c8 = idx & 15;
++            if (r < n_valid) {
++                const int p = p_base + r;
++                const size_t off = slot_base + ((size_t)(p % ring) * n_kv + kvh) * 128 + c8 * 8;
++                *reinterpret_cast<uint4*>(&sm_k[r][c8 * 8]) = __ldg(reinterpret_cast<const uint4*>(kc + off));
++                *reinterpret_cast<uint4*>(&sm_v[r][c8 * 8]) = __ldg(reinterpret_cast<const uint4*>(vc + off));
++            }
++        }
++        __syncthreads();
++
++        float s_tile[4][4];
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) acc[j] = acc[j] * alpha + beta * bf2f(vp[j]);
+-        l_w = l_w * alpha + beta;
+-        m_w = m_new;
+-    }
++        for (int nt = 0; nt < 4; ++nt) {
++            s_tile[nt][0] = 0.0f; s_tile[nt][1] = 0.0f; s_tile[nt][2] = 0.0f; s_tile[nt][3] = 0.0f;
++        }
+ 
+-    // Merge 8 warps via shared memory
+-    __shared__ float sm_m[8];
+-    __shared__ float sm_l[8];
+-    __shared__ float sm_o[8][128];
+-    if (lane == 0) {
+-        sm_m[warp] = m_w;
+-        sm_l[warp] = l_w;
+-    }
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) sm_o[warp][d0 + j] = acc[j];
+-    __syncthreads();
++        for (int kt = 0; kt < 8; ++kt) {
++            const int d0 = kt * 16 + 2 * t;
++#pragma unroll
++            for (int nt = 0; nt < 4; ++nt) {
++                const int kr = nt * 8 + g;
++                const uint32_t bk0 = *reinterpret_cast<const uint32_t*>(&sm_k[kr][d0]);
++                const uint32_t bk1 = *reinterpret_cast<const uint32_t*>(&sm_k[kr][d0 + 8]);
++                mma_m16n8k16_bf16(
++                    s_tile[nt][0], s_tile[nt][1], s_tile[nt][2], s_tile[nt][3],
++                    q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3],
++                    bk0, bk1);
++            }
++        }
++
++        float rmax0 = m0, rmax1 = m1;
++#pragma unroll
++        for (int nt = 0; nt < 4; ++nt) {
++            const int c0 = nt * 8 + 2 * t;
++            const int c1 = c0 + 1;
++            const int p0 = p_base + c0;
++            const int p1 = p_base + c1;
++            s_tile[nt][0] = (c0 < n_valid && p0 >= lo0 && p0 < hi0) ? (s_tile[nt][0] * scale_log2) : -INFINITY;
++            s_tile[nt][1] = (c1 < n_valid && p1 >= lo0 && p1 < hi0) ? (s_tile[nt][1] * scale_log2) : -INFINITY;
++            s_tile[nt][2] = (c0 < n_valid && p0 >= lo1 && p0 < hi1) ? (s_tile[nt][2] * scale_log2) : -INFINITY;
++            s_tile[nt][3] = (c1 < n_valid && p1 >= lo1 && p1 < hi1) ? (s_tile[nt][3] * scale_log2) : -INFINITY;
++            rmax0 = fmaxf(rmax0, fmaxf(s_tile[nt][0], s_tile[nt][1]));
++            rmax1 = fmaxf(rmax1, fmaxf(s_tile[nt][2], s_tile[nt][3]));
++        }
++        rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1));
++        rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
++        rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1));
++        rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
++
++        const float alpha0 = (m0 == -INFINITY) ? 0.0f : exp2f(m0 - rmax0);
++        const float alpha1 = (m1 == -INFINITY) ? 0.0f : exp2f(m1 - rmax1);
++        m0 = rmax0;
++        m1 = rmax1;
++        l0 *= alpha0;
++        l1 *= alpha1;
+ 
+-    if (warp == 0) {
+-        float m_all = -INFINITY;
+ #pragma unroll
+-        for (int w = 0; w < 8; ++w) m_all = fmaxf(m_all, sm_m[w]);
+-        float l_all = 0.0f;
+-        float o_all[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++        for (int nt = 0; nt < 16; ++nt) {
++            o_acc[nt][0] *= alpha0; o_acc[nt][1] *= alpha0;
++            o_acc[nt][2] *= alpha1; o_acc[nt][3] *= alpha1;
++        }
++        const float m0_sub = (m0 == -INFINITY) ? 0.0f : m0;
++        const float m1_sub = (m1 == -INFINITY) ? 0.0f : m1;
++
++        uint32_t p_reg[2][4];
++        float lsum0 = 0.0f, lsum1 = 0.0f;
+ #pragma unroll
+-        for (int w = 0; w < 8; ++w) {
+-            if (sm_l[w] > 0.0f) {
+-                const float g = expf(sm_m[w] - m_all);
+-                l_all += sm_l[w] * g;
++        for (int kt = 0; kt < 2; ++kt) {
++            const int nt0 = kt * 2;
++            const int nt1 = kt * 2 + 1;
++            const float p00 = exp2f(s_tile[nt0][0] - m0_sub);
++            const float p01 = exp2f(s_tile[nt0][1] - m0_sub);
++            const float p10 = exp2f(s_tile[nt0][2] - m1_sub);
++            const float p11 = exp2f(s_tile[nt0][3] - m1_sub);
++            const float p02 = exp2f(s_tile[nt1][0] - m0_sub);
++            const float p03 = exp2f(s_tile[nt1][1] - m0_sub);
++            const float p12 = exp2f(s_tile[nt1][2] - m1_sub);
++            const float p13 = exp2f(s_tile[nt1][3] - m1_sub);
++            lsum0 += p00 + p01 + p02 + p03;
++            lsum1 += p10 + p11 + p12 + p13;
++            __nv_bfloat162 b00 = __floats2bfloat162_rn(p00, p01);
++            __nv_bfloat162 b10 = __floats2bfloat162_rn(p10, p11);
++            __nv_bfloat162 b02 = __floats2bfloat162_rn(p02, p03);
++            __nv_bfloat162 b12 = __floats2bfloat162_rn(p12, p13);
++            p_reg[kt][0] = *reinterpret_cast<uint32_t*>(&b00);
++            p_reg[kt][1] = *reinterpret_cast<uint32_t*>(&b10);
++            p_reg[kt][2] = *reinterpret_cast<uint32_t*>(&b02);
++            p_reg[kt][3] = *reinterpret_cast<uint32_t*>(&b12);
++        }
++        lsum0 += __shfl_xor_sync(0xffffffffu, lsum0, 1);
++        lsum0 += __shfl_xor_sync(0xffffffffu, lsum0, 2);
++        lsum1 += __shfl_xor_sync(0xffffffffu, lsum1, 1);
++        lsum1 += __shfl_xor_sync(0xffffffffu, lsum1, 2);
++        l0 += lsum0;
++        l1 += lsum1;
++
+ #pragma unroll
+-                for (int j = 0; j < 4; ++j) o_all[j] += sm_o[w][d0 + j] * g;
++        for (int kt = 0; kt < 2; ++kt) {
++            const int pk0 = kt * 16 + 2 * t;
++#pragma unroll
++            for (int nt = 0; nt < 16; ++nt) {
++                const int d = nt * 8 + g;
++                __nv_bfloat162 vb0 = make_bfloat162(sm_v[pk0][d], sm_v[pk0 + 1][d]);
++                __nv_bfloat162 vb1 = make_bfloat162(sm_v[pk0 + 8][d], sm_v[pk0 + 9][d]);
++                mma_m16n8k16_bf16(
++                    o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
++                    p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3],
++                    *reinterpret_cast<uint32_t*>(&vb0), *reinterpret_cast<uint32_t*>(&vb1));
++            }
++        }
++        __syncthreads();
++    }
++
++    if (nch == 1) {
++        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
++        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
++        __nv_bfloat16* op0 = (qi0 < M_tot) ? (direct_out + ((size_t)(s * B + b0) * n_q + (kvh * G + qi0 % G)) * 128) : nullptr;
++        __nv_bfloat16* op1 = (qi1 < M_tot) ? (direct_out + ((size_t)(s * B + b1) * n_q + (kvh * G + qi1 % G)) * 128) : nullptr;
++#pragma unroll
++        for (int nt = 0; nt < 16; ++nt) {
++            const int d = nt * 8 + 2 * t;
++            if (op0) {
++                __nv_bfloat162 b0p = __floats2bfloat162_rn(o_acc[nt][0] * inv0, o_acc[nt][1] * inv0);
++                *reinterpret_cast<uint32_t*>(op0 + d) = *reinterpret_cast<uint32_t*>(&b0p);
++            }
++            if (op1) {
++                __nv_bfloat162 b1p = __floats2bfloat162_rn(o_acc[nt][2] * inv1, o_acc[nt][3] * inv1);
++                *reinterpret_cast<uint32_t*>(op1 + d) = *reinterpret_cast<uint32_t*>(&b1p);
++            }
++        }
++    } else {
++        const size_t ch_q_stride = (size_t)S * B * n_q;
++        if (qi0 < M_tot) {
++            const size_t qidx = (size_t)(s * B + b0) * n_q + (kvh * G + qi0 % G);
++            float* dst = p_out + ((size_t)ch * ch_q_stride + qidx) * 128;
++            if (t == 0) {
++                p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 0] = m0;
++                p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 1] = l0;
++            }
++#pragma unroll
++            for (int nt = 0; nt < 16; ++nt) {
++                const int d = nt * 8 + 2 * t;
++                dst[d] = o_acc[nt][0];
++                dst[d + 1] = o_acc[nt][1];
+             }
+         }
+-        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+-        __nv_bfloat16* op = out + ((size_t)row * n_q + qh) * 128 + d0;
++        if (qi1 < M_tot) {
++            const size_t qidx = (size_t)(s * B + b1) * n_q + (kvh * G + qi1 % G);
++            float* dst = p_out + ((size_t)ch * ch_q_stride + qidx) * 128;
++            if (t == 0) {
++                p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 0] = m1;
++                p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 1] = l1;
++            }
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) op[j] = f2bf(o_all[j] * inv_l);
++            for (int nt = 0; nt < 16; ++nt) {
++                const int d = nt * 8 + 2 * t;
++                dst[d] = o_acc[nt][2];
++                dst[d + 1] = o_acc[nt][3];
++            }
++        }
+     }
+ }
+ 
++// Merge split-K chunks for ergo_dspark_attn_bf16_tc.
++// Grid: (S * B, n_q, 1), Block: 128.
++extern "C" __global__ void __launch_bounds__(128) ergo_dspark_attn_merge(
++    const float* __restrict__ p_out,
++    const float* __restrict__ p_ml,
++    __nv_bfloat16* __restrict__ out,
++    int S, int B, int n_q, int nch) {
++    const int row = blockIdx.x;
++    const int qh = blockIdx.y;
++    const int d = threadIdx.x;
++    const size_t total_q = (size_t)S * B * n_q;
++    const size_t qidx = (size_t)row * n_q + qh;
++
++    float m_all = -INFINITY;
++    for (int c = 0; c < nch; ++c) {
++        const float mc = p_ml[((size_t)c * total_q + qidx) * 2 + 0];
++        m_all = fmaxf(m_all, mc);
++    }
++    float l_all = 0.0f;
++    float o_all = 0.0f;
++    for (int c = 0; c < nch; ++c) {
++        const float mc = p_ml[((size_t)c * total_q + qidx) * 2 + 0];
++        const float lc = p_ml[((size_t)c * total_q + qidx) * 2 + 1];
++        if (lc > 0.0f) {
++            const float g = exp2f(mc - m_all);
++            l_all += lc * g;
++            o_all += p_out[((size_t)c * total_q + qidx) * 128 + d] * g;
++        }
++    }
++    const float inv = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
++    out[qidx * 128 + d] = __float2bfloat16_rn(o_all * inv);
++}
++
+ // Sum 4 ranks of BF16 partial [world, rows, H] -> add to FP32 residual x -> RMSNorm(x, next_norm) -> BF16 h.
+-// Grid: (rows, 1, 1), Block: 256.
+-extern "C" __global__ void __launch_bounds__(256) ergo_dspark_sum_res_norm_bf16(
++// Vectorized uint4 + float4, register-cached single pass! Grid: (rows, 1, 1), Block: 512.
++extern "C" __global__ void __launch_bounds__(512) ergo_dspark_sum_res_norm_bf16(
+     const __nv_bfloat16* __restrict__ recv,
+     const __nv_bfloat16* __restrict__ next_norm,
+     float* __restrict__ x_res,
+     __nv_bfloat16* __restrict__ h_out,
+     int rows, int H, int world, float eps) {
+-    __shared__ float smem[32];
++    __shared__ float smem[16];
+     const int r = blockIdx.x;
++    const int tid = threadIdx.x;
+     if (r >= rows) return;
+     const size_t stride = (size_t)rows * H;
++    const int n8 = H >> 3;
+     float* xr = x_res + (size_t)r * H;
+ 
++    float v_reg[16];
+     float ss = 0.0f;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+-        float acc = 0.0f;
+-        for (int rk = 0; rk < world; ++rk) acc += bf2f(recv[(size_t)rk * stride + (size_t)r * H + i]);
+-        const float nv = xr[i] + acc;
+-        xr[i] = nv;
+-        ss += nv * nv;
++    int slot = 0;
++    for (int vi = tid; vi < n8; vi += 512, ++slot) {
++        const size_t off_el = (size_t)r * H + (size_t)vi * 8;
++        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++        for (int rk = 0; rk < world; ++rk) {
++            const uint4 raw = *reinterpret_cast<const uint4*>(recv + (size_t)rk * stride + off_el);
++            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float2 f = __bfloat1622float2(b2[j]);
++                acc[2 * j] += f.x;
++                acc[2 * j + 1] += f.y;
++            }
++        }
++        float4 x0 = *reinterpret_cast<const float4*>(xr + vi * 8);
++        float4 x1 = *reinterpret_cast<const float4*>(xr + vi * 8 + 4);
++        x0.x += acc[0]; x0.y += acc[1]; x0.z += acc[2]; x0.w += acc[3];
++        x1.x += acc[4]; x1.y += acc[5]; x1.z += acc[6]; x1.w += acc[7];
++        *reinterpret_cast<float4*>(xr + vi * 8) = x0;
++        *reinterpret_cast<float4*>(xr + vi * 8 + 4) = x1;
++        v_reg[slot * 8 + 0] = x0.x; v_reg[slot * 8 + 1] = x0.y;
++        v_reg[slot * 8 + 2] = x0.z; v_reg[slot * 8 + 3] = x0.w;
++        v_reg[slot * 8 + 4] = x1.x; v_reg[slot * 8 + 5] = x1.y;
++        v_reg[slot * 8 + 6] = x1.z; v_reg[slot * 8 + 7] = x1.w;
++        ss = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x0.z, x0.z, fmaf(x0.w, x0.w, ss))));
++        ss = fmaf(x1.x, x1.x, fmaf(x1.y, x1.y, fmaf(x1.z, x1.z, fmaf(x1.w, x1.w, ss))));
+     }
+-    const float inv = rsqrtf(block_sum(ss, smem) / (float)H + eps);
+-    __nv_bfloat16* hd = h_out + (size_t)r * H;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+-        hd[i] = f2bf(xr[i] * inv * bf2f(next_norm[i]));
++    const float inv = rsqrtf(block_sum<512>(ss, smem) / (float)H + eps);
++    uint4* hd = reinterpret_cast<uint4*>(h_out + (size_t)r * H);
++    const uint4* nw = reinterpret_cast<const uint4*>(next_norm);
++    slot = 0;
++    for (int vi = tid; vi < n8; vi += 512, ++slot) {
++        const uint4 wn = nw[vi];
++        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wn);
++        __nv_bfloat162 ob[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 wf = __bfloat1622float2(wb[j]);
++            ob[j] = __floats2bfloat162_rn(v_reg[slot * 8 + 2 * j] * inv * wf.x,
++                                          v_reg[slot * 8 + 2 * j + 1] * inv * wf.y);
++        }
++        hd[vi] = *reinterpret_cast<const uint4*>(ob);
+     }
+ }
+ 
+-// Elementwise SiLU(gate) * up (BF16).
+-extern "C" __global__ void __launch_bounds__(256) ergo_dspark_silu_mul_bf16(
+-    const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ up,
+-    __nv_bfloat16* __restrict__ out, int n) {
+-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i >= n) return;
+-    const float g = bf2f(gate[i]);
+-    const float u = bf2f(up[i]);
+-    out[i] = f2bf((g / (1.0f + expf(-g))) * u);
++// Vectorized fused SiLU(gate) * up from packed [rows, 2 * local_inter] -> [rows, local_inter] BF16.
++// Grid: (ceil((local_inter/8) / 256), rows, 1), Block: 256.
++extern "C" __global__ void __launch_bounds__(256) ergo_dspark_silu_mul_fused_bf16(
++    const __nv_bfloat16* __restrict__ gateup,
++    __nv_bfloat16* __restrict__ out,
++    int rows, int local_inter) {
++    const int r = blockIdx.y;
++    const int v8 = blockIdx.x * 256 + threadIdx.x;
++    const int n8 = local_inter >> 3;
++    if (r >= rows || v8 >= n8) return;
++    const __nv_bfloat16* row = gateup + (size_t)r * (2 * local_inter);
++    const uint4 graw = reinterpret_cast<const uint4*>(row)[v8];
++    const uint4 uraw = reinterpret_cast<const uint4*>(row + local_inter)[v8];
++    const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&graw);
++    const __nv_bfloat162* ub = reinterpret_cast<const __nv_bfloat162*>(&uraw);
++    __nv_bfloat162 ob[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const float2 gf = __bfloat1622float2(gb[j]);
++        const float2 uf = __bfloat1622float2(ub[j]);
++        const float o0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
++        const float o1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
++        ob[j] = __floats2bfloat162_rn(o0, o1);
++    }
++    reinterpret_cast<uint4*>(out + (size_t)r * local_inter)[v8] = *reinterpret_cast<const uint4*>(ob);
+ }
+ 
+-// Extract mask rows b = 1..B-1 from [S, B, H] into contiguous [S * (B - 1), H] BF16.
+-// Grid: (S * (B - 1), 1, 1), Block: 256.
+-extern "C" __global__ void __launch_bounds__(256) ergo_dspark_take_masks_bf16(
+-    const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ out,
+-    int S, int B, int H) {
+-    const int idx = blockIdx.x;
+-    const int bm = B - 1;
+-    const int s = idx / bm;
+-    const int k = idx - s * bm;
++// Streaming Q8 Vanilla Markov head parallel local argmax across 128 blocks per stream (2.3x faster than BF16!).
++// Grid: (128, S, 1), Block: 256.
++extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argmax_q8(
++    const float* __restrict__ base_logits,
++    const __nv_bfloat16* __restrict__ markov_w1,  // [V, 256]
++    const int8_t* __restrict__ markov_w2_q8,      // [local_V, 256]
++    const float* __restrict__ markov_w2_sc,       // [local_V]
++    const int32_t* __restrict__ prev_tok,         // [S]
++    float* __restrict__ part_best,                // [S * 128 * 2]
++    int S, int bm, int k, int local_V, int vocab_lo) {
++    __shared__ float m_emb[256];
++    __shared__ float sm_val[8];
++    __shared__ int32_t sm_id[8];
++    const int s = blockIdx.y;
+     if (s >= S) return;
+-    const __nv_bfloat16* src = h + ((size_t)s * B + (k + 1)) * H;
+-    __nv_bfloat16* dst = out + (size_t)idx * H;
+-    for (int i = threadIdx.x; i < H; i += blockDim.x) dst[i] = src[i];
++    const int tid = threadIdx.x;
++    const int pt = prev_tok[s];
++    m_emb[tid] = bf2f(markov_w1[(size_t)pt * 256 + tid]);
++    __syncthreads();
++
++    const int sub = tid >> 4;   // 0..15
++    const int sl = tid & 15;    // 0..15 (16 dims per lane -> 256 dims per half-warp)
++    float me[16];
++#pragma unroll
++    for (int j = 0; j < 16; ++j) me[j] = m_emb[sl * 16 + j];
++
++    const float* bl = base_logits + ((size_t)s * bm + k) * local_V;
++    float best_v = -INFINITY;
++    int32_t best_i = 0;
++
++    const int stride_v = gridDim.x * 16;
++    for (int v = blockIdx.x * 16 + sub; v < local_V; v += stride_v) {
++        const int4 w16 = ld_cs_i4(reinterpret_cast<const int4*>(markov_w2_q8 + (size_t)v * 256) + sl);
++        const int8_t* wb = reinterpret_cast<const int8_t*>(&w16);
++        float dot = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 16; ++j) dot = fmaf((float)wb[j], me[j], dot);
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
++        if (sl == 0) {
++            const float tot = bl[v] + dot * __ldg(markov_w2_sc + v);
++            if (tot > best_v) {
++                best_v = tot;
++                best_i = v;
++            }
++        }
++    }
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    if (lane != 0 && lane != 16) { best_v = -INFINITY; best_i = 0; }
++    {
++        const float ov = __shfl_xor_sync(0xffffffffu, best_v, 16);
++        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, 16);
++        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
++    }
++    if (lane == 0) { sm_val[warp] = best_v; sm_id[warp] = best_i; }
++    __syncthreads();
++    if (tid == 0) {
++        float bv = sm_val[0]; int32_t bi = sm_id[0];
++        for (int w = 1; w < 8; ++w) {
++            if (sm_val[w] > bv || (sm_val[w] == bv && sm_id[w] < bi)) { bv = sm_val[w]; bi = sm_id[w]; }
++        }
++        const int out_idx = (s * gridDim.x + blockIdx.x) * 2;
++        part_best[out_idx + 0] = bv;
++        part_best[out_idx + 1] = __int_as_float(vocab_lo + bi);
++    }
+ }
+ 
+-// Vanilla Markov head parallel local argmax across 64 blocks per stream for draft position k (0..B-2):
+-//   logit[v] = base_logits[(s * bm + k) * local_V + v] + dot(markov_w2[v], markov_w1[prev_tok[s]])
+-// Outputs part_best[(s * gridDim.x + blockIdx.x) * 2 + 0..1] = (max_val, __int_as_float(vocab_lo + best_v)).
+-// Grid: (64, S, 1), Block: 256.
++// BF16 fallback Vanilla Markov head parallel local argmax across 128 blocks per stream.
++// Grid: (128, S, 1), Block: 256.
+ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argmax(
+     const float* __restrict__ base_logits,
+     const __nv_bfloat16* __restrict__ markov_w1,  // [V, 256]
+     const __nv_bfloat16* __restrict__ markov_w2,  // [local_V, 256]
+     const int32_t* __restrict__ prev_tok,         // [S]
+-    float* __restrict__ part_best,                // [S * 64 * 2]
++    float* __restrict__ part_best,                // [S * 128 * 2]
+     int S, int bm, int k, int local_V, int vocab_lo) {
+     __shared__ float m_emb[256];
+     __shared__ float sm_val[8];
+@@ -333,23 +698,27 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argma
+     m_emb[tid] = bf2f(markov_w1[(size_t)pt * 256 + tid]);
+     __syncthreads();
+ 
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    float me[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) me[j] = m_emb[lane * 8 + j];
++
+     const float* bl = base_logits + ((size_t)s * bm + k) * local_V;
+     float best_v = -INFINITY;
+     int32_t best_i = 0;
+ 
+-    const int warp = tid >> 5;
+-    const int lane = tid & 31;
+     const int stride_v = gridDim.x * 8;
+     for (int v = blockIdx.x * 8 + warp; v < local_V; v += stride_v) {
+         const __nv_bfloat16* w2 = markov_w2 + (size_t)v * 256 + lane * 8;
+-        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(w2));
++        const uint4 raw = ld_cs_u4(reinterpret_cast<const uint4*>(w2));
+         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+         float dot = 0.0f;
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             const float2 fp = __bfloat1622float2(b2[j]);
+-            dot = fmaf(fp.x, m_emb[lane * 8 + 2 * j], dot);
+-            dot = fmaf(fp.y, m_emb[lane * 8 + 2 * j + 1], dot);
++            dot = fmaf(fp.x, me[2 * j], dot);
++            dot = fmaf(fp.y, me[2 * j + 1], dot);
+         }
+         dot = warp_sum(dot);
+         if (lane == 0) {
+@@ -380,12 +749,12 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argma
+     }
+ }
+ 
+-// Reduce 64 partial local bests per stream -> local_best[S * 4] (16-byte aligned per stream for RoCE).
+-// Grid: (S, 1, 1), Block: 64.
+-extern "C" __global__ void __launch_bounds__(64) ergo_dspark_markov_local_reduce(
++// Reduce up to 128 partial local bests per stream -> local_best[S * 4] (16-byte aligned per stream for RoCE).
++// Grid: (S, 1, 1), Block: 128.
++extern "C" __global__ void __launch_bounds__(128) ergo_dspark_markov_local_reduce(
+     const float* __restrict__ part_best, float* __restrict__ local_best, int S, int nparts) {
+-    __shared__ float sm_v[64];
+-    __shared__ int32_t sm_i[64];
++    __shared__ float sm_v[128];
++    __shared__ int32_t sm_i[128];
+     const int s = blockIdx.x;
+     if (s >= S) return;
+     const int tid = threadIdx.x;
+@@ -442,3 +811,52 @@ extern "C" __global__ void __launch_bounds__(32) ergo_dspark_init_prev(
+     const int s = threadIdx.x;
+     if (s < S) prev_tok[s] = (int32_t)in_tok[s];
+ }
++
++// DSpark confidence_head.proj: sigmoid(dot(w[0..H], h[s, k]) + dot(w[H..H+256], markov_w1[prev]) + bias).
++// prev = (k == 0) ? (int32_t)in_tok[s] : out_drafts[s * bm + k - 1].
++// Grid: (S * bm, 1, 1), Block: 256.
++extern "C" __global__ void __launch_bounds__(256) ergo_dspark_confidence(
++    const __nv_bfloat16* __restrict__ h_bf16,     // [S * bm, H]
++    const __nv_bfloat16* __restrict__ markov_w1,  // [V, 256]
++    const int64_t* __restrict__ in_tok,           // [S]
++    const int32_t* __restrict__ out_drafts,       // [S * bm]
++    const float* __restrict__ conf_w,             // [H + 256]
++    float conf_b,
++    float* __restrict__ out_conf,                 // [S * bm]
++    int S, int bm, int H) {
++    __shared__ float smem[8];
++    const int idx = blockIdx.x;
++    const int s = idx / bm;
++    const int k = idx - s * bm;
++    if (s >= S) return;
++
++    const int tid = threadIdx.x;
++    const __nv_bfloat16* hr = h_bf16 + (size_t)idx * H;
++    float acc = 0.0f;
++    const int h4 = H >> 2;
++    for (int vi = tid; vi < h4; vi += 256) {
++        const uint2 raw = *reinterpret_cast<const uint2*>(hr + vi * 4);
++        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
++        const float2 f0 = __bfloat1622float2(bp[0]);
++        const float2 f1 = __bfloat1622float2(bp[1]);
++        const float4 w = *reinterpret_cast<const float4*>(conf_w + vi * 4);
++        acc = fmaf(f0.x, w.x, acc);
++        acc = fmaf(f0.y, w.y, acc);
++        acc = fmaf(f1.x, w.z, acc);
++        acc = fmaf(f1.y, w.w, acc);
++    }
++    const int32_t prev = (k == 0) ? (int32_t)in_tok[s] : out_drafts[s * bm + k - 1];
++    acc = fmaf(bf2f(markov_w1[(size_t)prev * 256 + tid]), conf_w[H + tid], acc);
++
++    const float raw_logit = block_sum<256>(acc, smem) + conf_b;
++    if (tid == 0) {
++        float p;
++        if (raw_logit >= 0.0f) {
++            p = 1.0f / (1.0f + expf(-raw_logit));
++        } else {
++            const float e = expf(raw_logit);
++            p = e / (1.0f + e);
++        }
++        out_conf[idx] = p;
++    }
++}
+diff --git a/zig/kernels/cuda/ergo/glue.cu b/zig/kernels/cuda/ergo/glue.cu
+index 8c7eecde..5b8d13bc 100644
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -477,6 +477,10 @@ extern "C" __global__ void __launch_bounds__(256) ergo_router_bf16_gemv4(
+     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, float* __restrict__ y, int rows, int n, int k) {
+     router_bf16_gemv_body<4>(x, w, y, rows, n, k);
+ }
++extern "C" __global__ void __launch_bounds__(256) ergo_router_bf16_gemv9(
++    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, float* __restrict__ y, int rows, int n, int k) {
++    router_bf16_gemv_body<9>(x, w, y, rows, n, k);
++}
+ 
+ // 7. Sigmoid + router_bias top-k router.
+ extern "C" __global__ void ergo_sigmoid_topk_router(
+@@ -756,9 +760,14 @@ __device__ __forceinline__ void q8_gemv_stream_body(
+     }
+ 
+     for (int kv = lane; kv < k_vec; kv += 32) {
+-        int4 w16[RN];
++        float wf[RN][16];
+ #pragma unroll
+-        for (int c = 0; c < RN; ++c) w16[c] = ld_cs_i4(w_ptrs[c] + kv);
++        for (int c = 0; c < RN; ++c) {
++            const int4 w16 = ld_cs_i4(w_ptrs[c] + kv);
++            const int8_t* wb = reinterpret_cast<const int8_t*>(&w16);
++#pragma unroll
++            for (int j = 0; j < 16; ++j) wf[c][j] = (float)wb[j];
++        }
+ 
+ #pragma unroll
+         for (int m = 0; m < BM; ++m) {
+@@ -781,9 +790,8 @@ __device__ __forceinline__ void q8_gemv_stream_body(
+                 }
+ #pragma unroll
+                 for (int c = 0; c < RN; ++c) {
+-                    const int8_t* wb = reinterpret_cast<const int8_t*>(&w16[c]);
+ #pragma unroll
+-                    for (int j = 0; j < 16; ++j) acc[c][m] = fmaf(xf[j], (float)wb[j], acc[c][m]);
++                    for (int j = 0; j < 16; ++j) acc[c][m] = fmaf(xf[j], wf[c][j], acc[c][m]);
+                 }
+             }
+         }
+@@ -836,6 +844,9 @@ DEFINE_Q8_GEMV(ergo_q8_gemv4_relu2_bf16, 4, 2, false, true)
+ DEFINE_Q8_GEMV(ergo_q8_gemv8_bf16, 8, 2, false, false)
+ DEFINE_Q8_GEMV(ergo_q8_gemv8_f32, 8, 2, true, false)
+ DEFINE_Q8_GEMV(ergo_q8_gemv8_relu2_bf16, 8, 2, false, true)
++DEFINE_Q8_GEMV(ergo_q8_gemv9_bf16, 9, 2, false, false)
++DEFINE_Q8_GEMV(ergo_q8_gemv9_f32, 9, 2, true, false)
++DEFINE_Q8_GEMV(ergo_q8_gemv9_relu2_bf16, 9, 2, false, true)
+ #undef DEFINE_Q8_GEMV
+ 
+ // 13. Division-free 2D vectorized per-row INT8 -> BF16 dequantization (16 elements/thread).
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 1576e469..3f380d3a 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -785,3 +785,130 @@ extern "C" __global__ void __launch_bounds__(128) ergo_exl3_grouped_k6(
+     int K, int N, int P, int sk, int maxm, int slots, int xdiv) {
+     ergo_grouped_spec<6>(X, T_ptrs, uids, ucount, members, z, K, N, P, sk, maxm, slots, xdiv);
+ }
++
++// Fused multi-row (rows=2..255) EXL3 mcg grouped decode (sk=1, 16 KiB two-half SMEM, zero z DRAM traffic):
++//   FUSED_UP = true  (K2=4): fwht128 -> *svh -> bf16r -> relu2 -> bf16r -> *suh_dn -> fwht128 -> half xd[P, N]
++//   FUSED_UP = false (K2=6): fwht128 -> *svh -> bf16 ey[P, N]
++template <int K2, bool FUSED_UP>
++__device__ __forceinline__ void ergo_grouped_fused_spec(
++    const half* __restrict__ X,
++    const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids,
++    const int* __restrict__ ucount,
++    const int* __restrict__ members,
++    const half* __restrict__ svh,
++    const half* __restrict__ suh_dn,
++    void* __restrict__ out,
++    int K, int N, int maxm, int slots, int xdiv) {
++    const int u = blockIdx.x;
++    if (u >= ucount[0]) return;
++    const int nblock = blockIdx.y;
++    const int mtile = blockIdx.z;
++    constexpr int M = 16, NT = 8, W = 4;
++    const int e = uids[u];
++    const uint32_t* T = reinterpret_cast<const uint32_t*>(T_ptrs[e]);
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int NTILES = N >> 4;
++
++    __shared__ int rows_sh[M];
++    if (threadIdx.x < M) {
++        const int m = mtile * M + threadIdx.x;
++        const int code = m < maxm ? members[u * maxm + m] : -1;
++        rows_sh[threadIdx.x] = code >= 0 ? ((code >> 5) * slots + (code & 31)) : -1;
++    }
++    __syncthreads();
++    if (rows_sh[0] < 0) return;
++    int r0[1] = {rows_sh[g]};
++    int r1[1] = {rows_sh[g + 8]};
++    const half* x0[1] = {X + (size_t)(r0[0] < 0 ? 0 : (r0[0] / xdiv)) * K + 2 * t};
++    const half* x1[1] = {X + (size_t)(r1[0] < 0 ? 0 : (r1[0] / xdiv)) * K + 2 * t};
++    const int per_warp = (K >> 4) / W;
++    const int kt0 = warp * per_warp;
++    const int nt0 = nblock * NT;
++
++    float acc[1][NT][2][4];
++#pragma unroll
++    for (int i = 0; i < NT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[0][i][h][c] = 0.0f;
++
++    tf_exl3::warp_tiles<1, K2, NT, GROUPED_LOAD, 1>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);
++
++    // Reuse 16 KiB SMEM across first half (rows 0..7) and optional second half (rows 8..15).
++    __shared__ __align__(16) float red[W][8][NT * 16];
++    const int col0 = nblock * 128 + 4 * lane;
++    const uint2 sv_raw = *reinterpret_cast<const uint2*>(svh + (size_t)e * N + col0);
++    const half* svp = reinterpret_cast<const half*>(&sv_raw);
++    uint2 su_raw;
++    const half* sup = nullptr;
++    if constexpr (FUSED_UP) {
++        su_raw = *reinterpret_cast<const uint2*>(suh_dn + (size_t)e * N + col0);
++        sup = reinterpret_cast<const half*>(&su_raw);
++    }
++
++    const int n_halves = (rows_sh[8] >= 0) ? 2 : 1;
++    for (int hf = 0; hf < n_halves; ++hf) {
++        if (hf > 0) __syncthreads();
++#pragma unroll
++        for (int i = 0; i < NT; ++i)
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int col = i * 16 + h * 8 + 2 * t;
++                red[warp][g][col]     = acc[0][i][h][hf * 2 + 0];
++                red[warp][g][col + 1] = acc[0][i][h][hf * 2 + 1];
++            }
++        __syncthreads();
++
++        for (int r_local = warp; r_local < 8; r_local += W) {
++            const int p = rows_sh[hf * 8 + r_local];
++            if (p < 0) continue;
++            float v[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int c = 4 * lane + j;
++                v[j] = red[0][r_local][c] + red[1][r_local][c] + red[2][r_local][c] + red[3][r_local][c];
++            }
++            tf_exl3::fwht128(v, lane);
++            if constexpr (FUSED_UP) {
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float u_bf = __bfloat162float(__float2bfloat16_rn(v[j] * tf_exl3::HAD_SCALE * __half2float(svp[j])));
++                    const float r = fmaxf(u_bf, 0.0f);
++                    const float act = __bfloat162float(__float2bfloat16_rn(r * r));
++                    v[j] = act * __half2float(sup[j]);
++                }
++                tf_exl3::fwht128(v, lane);
++                const half2 o0 = __floats2half2_rn(v[0] * tf_exl3::HAD_SCALE, v[1] * tf_exl3::HAD_SCALE);
++                const half2 o1 = __floats2half2_rn(v[2] * tf_exl3::HAD_SCALE, v[3] * tf_exl3::HAD_SCALE);
++                *reinterpret_cast<uint2*>(reinterpret_cast<half*>(out) + (size_t)p * N + col0) =
++                    make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
++            } else {
++                const __nv_bfloat162 o0 = __floats2bfloat162_rn(
++                    v[0] * tf_exl3::HAD_SCALE * __half2float(svp[0]),
++                    v[1] * tf_exl3::HAD_SCALE * __half2float(svp[1]));
++                const __nv_bfloat162 o1 = __floats2bfloat162_rn(
++                    v[2] * tf_exl3::HAD_SCALE * __half2float(svp[2]),
++                    v[3] * tf_exl3::HAD_SCALE * __half2float(svp[3]));
++                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(out) + (size_t)p * N + col0) =
++                    make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
++            }
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128) ergo_exl3_grouped_up_k4_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int maxm, int slots, int xdiv) {
++    ergo_grouped_fused_spec<4, true>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, maxm, slots, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(128) ergo_exl3_grouped_dn_k6_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_dn,
++    __nv_bfloat16* __restrict__ ey, int K, int N, int maxm, int slots, int xdiv) {
++    ergo_grouped_fused_spec<6, false>(X, T_ptrs, uids, ucount, members, svh_dn, nullptr, ey, K, N, maxm, slots, xdiv);
++}
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 5c57e7ac..5bf7e46f 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -1,13 +1,12 @@
+-//! Amazon-FMR/Ergo-dspark speculative decoding drafter (3.24B, 5-layer Qwen3 DFlash + Vanilla Markov head, TP=4).
++//! Amazon-FMR/Ergo-dspark speculative decoding drafter (3.24B, 5-layer Qwen3 DFlash + Vanilla Markov + Confidence head, TP=4).
+ //!
+-//! Architecture (Amazon-FMR/Ergo-dspark):
+-//!   - 5 target taps: target_layer_ids = [1, 16, 31, 46, 61]
+-//!   - fc: [8192, 40960] (output-sharded TP=4 -> [2048, 40960]) + allGather + hidden_norm (eps=1e-12)
+-//!   - 5 Qwen3 layers (H=8192, I=16384 SiLU SwiGLU, 64 Q / 8 KV heads, head_dim=128, window=32768, theta=1e6)
+-//!   - BF16 per-layer KV ring (ring=36864 >= 32768 + 2048; 0.75 GiB/rank for 4 slots)
+-//!   - block_size = 8 (1 anchor token + 7 mask_token_id=4 rows -> drafts 7 tokens)
+-//!   - Vanilla Markov head: markov_w1 [262144, 256] (replicated), markov_w2 [65536, 256] (TP=4 sharded)
+-//!   - Reuses target's sharded tok_embeddings and sharded lm_head.
++//! Architecture & Wave 2 optimizations:
++//!   - sample_from_anchor = true, DRAFT_BLOCK = 8 ([anchor, mask*7]) -> ALL 8 rows predict 8 speculative tokens!
++//!   - Target verification window BLOCK = 9 (1 pending + 8 drafts)
++//!   - Confidence head (confidence_head.proj [1, 8448] + bias) -> per-position acceptance probabilities for lanes!
++//!   - Per-row Q8 quantization + fused wqkv (zero-copy wkv tail for record!) + fused wgateup + Q8 fc & markov_w2
++//!   - TensorCore GQA causal/non-causal block-attention (64x KV reuse, 3-bucket split-K graphs, up to 21.7x faster at 32K)
++//!   - Vectorized 512-thread register-cached glue kernels + 128-part Q8 streaming Markov argmax
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+@@ -18,18 +17,23 @@ const fwd = @import("forward.zig");
+ 
+ const Stream = cuda.Stream;
+ const Args = cuda.Args;
++const DenseMat = load_.DenseMat;
+ 
+ pub const NUM_LAYERS: usize = 5;
+ pub const NUM_TAPS: usize = 5;
+ pub const TAPS = [NUM_TAPS]usize{ 1, 16, 31, 46, 61 };
+-pub const BLOCK: usize = 9; // 1 anchor + 8 draft positions (num_speculative_tokens = 8)
+-pub const DRAFTS: usize = BLOCK - 1;
++pub const DRAFT_BLOCK: usize = 8; // block_size = 8: 1 anchor + 7 mask rows (sample_from_anchor = true -> 8 drafts)
++pub const DRAFTS: usize = DRAFT_BLOCK; // 8 speculative tokens drafted per block
++pub const BLOCK: usize = DRAFTS + 1; // 9 target verify rows (1 pending + 8 drafts)
+ pub const MASK_TOKEN_ID: i64 = 4;
+ pub const WINDOW: usize = 32768;
+-pub const RING: usize = 36864; // >= WINDOW (32768) + MAX_ROWS (2048) + BLOCK (8)
++pub const RING: usize = 36864; // >= WINDOW (32768) + MAX_ROWS (2048) + DRAFT_BLOCK (8)
+ pub const INTER: usize = 16384;
+ pub const MARKOV_RANK: usize = 256;
++pub const MARKOV_PARTS: usize = 128;
+ pub const MAX_STREAMS: usize = 8;
++pub const MAX_ATTN_NCH: usize = 24;
++pub const NUM_ATTN_BUCKETS: usize = 3;
+ pub const RMS_EPS: f32 = 1e-12;
+ pub const ROPE_THETA: f64 = 1_000_000.0;
+ 
+@@ -40,18 +44,44 @@ fn ci(x: usize) c_int {
+     return @intCast(x);
+ }
+ 
++fn envBoolDefault(name: [*:0]const u8, default: bool) bool {
++    const p = std.c.getenv(name) orelse return default;
++    const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
++    if (s.len == 0) return default;
++    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) return false;
++    return true;
++}
++
++fn envIntDefault(name: [*:0]const u8, default: i32) i32 {
++    const p = std.c.getenv(name) orelse return default;
++    const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
++    return std.fmt.parseInt(i32, s, 10) catch default;
++}
++
++fn attnBucketOf(max_end: usize) usize {
++    if (max_end <= 512) return 0;
++    if (max_end <= 4096) return 1;
++    return 2;
++}
++
++fn attnNchOf(bucket: usize) usize {
++    return switch (bucket) {
++        0 => 1,
++        1 => 8,
++        else => MAX_ATTN_NCH,
++    };
++}
++
+ const Layer = struct {
+     in_norm: u64 = 0,
+     post_norm: u64 = 0,
+     q_norm: u64 = 0,
+     k_norm: u64 = 0,
+-    q: u64 = 0, // [local_q_dim, H] BF16
+-    k: u64 = 0, // [local_kv_dim, H] BF16
+-    v: u64 = 0, // [local_kv_dim, H] BF16
+-    o: u64 = 0, // [H, local_q_dim] BF16
+-    gate: u64 = 0, // [local_inter, H] BF16
+-    up: u64 = 0, // [local_inter, H] BF16
+-    down: u64 = 0, // [H, local_inter] BF16
++    wqkv: DenseMat = .{}, // [local_q + 2*local_kv, H]
++    wkv: DenseMat = .{}, // [2*local_kv, H] zero-copy tail alias into wqkv
++    o: DenseMat = .{}, // [H, local_q]
++    wgateup: DenseMat = .{}, // [2*local_inter, H]
++    down: DenseMat = .{}, // [H, local_inter]
+ };
+ 
+ pub const Drafter = struct {
+@@ -65,23 +95,30 @@ pub const Drafter = struct {
+     f_unpack_norm: cuda.Function,
+     f_embed_block: cuda.Function,
+     f_qk_rope: cuda.Function,
+-    f_attn: cuda.Function,
++    f_attn_tc: cuda.Function,
++    f_attn_merge: cuda.Function,
+     f_sum_res_norm: cuda.Function,
+-    f_silu_mul: cuda.Function,
+-    f_take_masks: cuda.Function,
++    f_silu_mul_fused: cuda.Function,
+     f_init_prev: cuda.Function,
+     f_markov_argmax: cuda.Function,
++    f_markov_argmax_q8: cuda.Function,
+     f_markov_reduce: cuda.Function,
+     f_markov_pick: cuda.Function,
++    f_confidence: cuda.Function,
+ 
+-    // Weights (TP=4 sharded)
+-    fc: u64 = 0, // [H / world, 5 * H] BF16
++    // Weights (TP=4 sharded, Q8 when dense_q8 is enabled)
++    fc: DenseMat = .{}, // [H / world, 5 * H]
+     hidden_norm: u64 = 0, // [H] BF16
+     norm: u64 = 0, // [H] BF16
+     layers: [NUM_LAYERS]Layer = @splat(.{}),
+     markov_w1: u64 = 0, // [V, 256] BF16
+-    markov_w2: u64 = 0, // [local_V, 256] BF16
+-    mask_emb: u64 = 0, // [H] F32 (precomputed from target tok_emb[MASK_TOKEN_ID])
++    markov_w2: DenseMat = .{}, // [local_V, 256] Q8 or BF16
++    conf_w: u64 = 0, // [H + 256] F32
++    conf_bias: f32 = 0.0,
++    has_conf: bool = false,
++    is_causal: bool = true,
++    tap_shift: i32 = 0,
++    mask_emb: u64 = 0, // [H] F32
+     inv_freq: u64 = 0, // [64] F32
+ 
+     // Per-layer BF16 KV ring: [slots, RING, local_kv_heads, 128]
+@@ -89,47 +126,47 @@ pub const Drafter = struct {
+     vc: [NUM_LAYERS]u64 = @splat(0),
+     kv_bytes: usize = 0,
+ 
+-    // Scratch buffers
++    // Context record scratch buffers
+     tapbuf: u64 = 0, // [MAX_ROWS, 5, H] BF16
+     fc_part: u64 = 0, // [MAX_ROWS, H / world] BF16
+     fc_recv: u64 = 0, // [world, MAX_ROWS, H / world] BF16
+     ctx_h: u64 = 0, // [MAX_ROWS, H] BF16
+-    ctx_k: u64 = 0, // [MAX_ROWS, local_kv_dim] BF16
+-    ctx_v: u64 = 0, // [MAX_ROWS, local_kv_dim] BF16
++    ctx_kv: u64 = 0, // [MAX_ROWS, 2 * local_kv_dim] BF16
+ 
+-    // Draft-pass scratch (up to MAX_STREAMS * BLOCK rows)
++    // Draft-pass scratch (up to MAX_STREAMS * DRAFT_BLOCK rows)
+     in_tok: u64 = 0, // [MAX_STREAMS] i64
+     in_pos0: u64 = 0, // [MAX_STREAMS] i32
+     in_slot: u64 = 0, // [MAX_STREAMS] i32
+-    rpos: u64 = 0, // [MAX_STREAMS * BLOCK] i32
+-    rslot: u64 = 0, // [MAX_STREAMS * BLOCK] i32
++    rpos: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK] i32
++    rslot: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK] i32
+     anc_part: u64 = 0, // [MAX_STREAMS, H] F32
+     anc_recv: u64 = 0, // [world, MAX_STREAMS, H] F32
+-    x_res: u64 = 0, // [MAX_STREAMS * BLOCK, H] F32
+-    h_bf16: u64 = 0, // [MAX_STREAMS * BLOCK, H] BF16
+-    q_raw: u64 = 0, // [MAX_STREAMS * BLOCK, local_q_dim] BF16
+-    q_rot: u64 = 0, // [MAX_STREAMS * BLOCK, local_q_dim] BF16
+-    k_raw: u64 = 0, // [MAX_STREAMS * BLOCK, local_kv_dim] BF16
+-    v_raw: u64 = 0, // [MAX_STREAMS * BLOCK, local_kv_dim] BF16
+-    attn_out: u64 = 0, // [MAX_STREAMS * BLOCK, local_q_dim] BF16
+-    gate_buf: u64 = 0, // [MAX_STREAMS * BLOCK, local_inter] BF16
+-    up_buf: u64 = 0, // [MAX_STREAMS * BLOCK, local_inter] BF16
+-    part_bf16: u64 = 0, // [MAX_STREAMS * BLOCK, H] BF16
+-    recv_bf16: u64 = 0, // [world, MAX_STREAMS * BLOCK, H] BF16
+-    h_masks: u64 = 0, // [MAX_STREAMS * DRAFTS, H] BF16
++    x_res: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, H] F32
++    h_bf16: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, H] BF16
++    qkv_raw: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, local_q + 2*local_kv] BF16
++    q_rot: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, local_q_dim] BF16
++    attn_pout: u64 = 0, // [MAX_ATTN_NCH, MAX_STREAMS * DRAFT_BLOCK, local_q_dim] F32
++    attn_pml: u64 = 0, // [MAX_ATTN_NCH, MAX_STREAMS * DRAFT_BLOCK, n_q, 2] F32
++    attn_out: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, local_q_dim] BF16
++    gateup_buf: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, 2 * local_inter] BF16
++    mlp_act: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, local_inter] BF16
++    part_bf16: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, H] BF16
++    recv_bf16: u64 = 0, // [world, MAX_STREAMS * DRAFT_BLOCK, H] BF16
+     base_logits: u64 = 0, // [MAX_STREAMS * DRAFTS, local_V] F32
+     prev_tok: u64 = 0, // [MAX_STREAMS] i32
+-    part_best: u64 = 0, // [MAX_STREAMS * 64 * 2] F32
+-    local_best: u64 = 0, // [MAX_STREAMS * 2] F32
+-    all_best: u64 = 0, // [world, MAX_STREAMS * 2] F32
++    part_best: u64 = 0, // [MAX_STREAMS * MARKOV_PARTS * 2] F32
++    local_best: u64 = 0, // [MAX_STREAMS * 4] F32
++    all_best: u64 = 0, // [world, MAX_STREAMS * 4] F32
+     out_drafts: u64 = 0, // [MAX_STREAMS * DRAFTS] i32
++    out_conf: u64 = 0, // [MAX_STREAMS * DRAFTS] f32
+ 
+-    graphs: [MAX_STREAMS + 1]?cuda.graph.Exec = @splat(null),
++    graphs: [MAX_STREAMS + 1][NUM_ATTN_BUCKETS]?cuda.graph.Exec = @splat(@splat(null)),
+     no_graph: bool = false,
+ 
+-    pub fn tapIndex(layer_idx: usize) ?usize {
++    pub fn tapIndex(dr: *const Drafter, layer_idx: usize) ?usize {
++        const li: i32 = @intCast(layer_idx);
+         inline for (TAPS, 0..) |tl, ti| {
+-            if (layer_idx == tl) return ti;
++            if (li == @as(i32, @intCast(tl)) + dr.tap_shift) return ti;
+         }
+         return null;
+     }
+@@ -146,6 +183,7 @@ pub const Drafter = struct {
+         const local_q = v.n_heads * cfg.head_dim;
+         const local_kv = v.n_kv_heads * cfg.head_dim;
+         const local_inter = INTER / world;
++        const use_q8 = w.dense_q8;
+ 
+         const dr = try gpa.create(Drafter);
+         errdefer gpa.destroy(dr);
+@@ -159,14 +197,18 @@ pub const Drafter = struct {
+             .f_unpack_norm = undefined,
+             .f_embed_block = undefined,
+             .f_qk_rope = undefined,
+-            .f_attn = undefined,
++            .f_attn_tc = undefined,
++            .f_attn_merge = undefined,
+             .f_sum_res_norm = undefined,
+-            .f_silu_mul = undefined,
+-            .f_take_masks = undefined,
++            .f_silu_mul_fused = undefined,
+             .f_init_prev = undefined,
+             .f_markov_argmax = undefined,
++            .f_markov_argmax_q8 = undefined,
+             .f_markov_reduce = undefined,
+             .f_markov_pick = undefined,
++            .f_confidence = undefined,
++            .is_causal = envBoolDefault("TF_ERGO_DSPARK_CAUSAL", true),
++            .tap_shift = envIntDefault("TF_ERGO_DSPARK_TAP_SHIFT", 0),
+             .no_graph = m.no_graph,
+         };
+         errdefer {
+@@ -178,14 +220,16 @@ pub const Drafter = struct {
+         dr.f_unpack_norm = try dr.mod.function("ergo_dspark_unpack_norm_bf16");
+         dr.f_embed_block = try dr.mod.function("ergo_dspark_embed_block");
+         dr.f_qk_rope = try dr.mod.function("ergo_dspark_qk_rope_bf16");
+-        dr.f_attn = try dr.mod.function("ergo_dspark_attn_bf16");
++        dr.f_attn_tc = try dr.mod.function("ergo_dspark_attn_bf16_tc");
++        dr.f_attn_merge = try dr.mod.function("ergo_dspark_attn_merge");
+         dr.f_sum_res_norm = try dr.mod.function("ergo_dspark_sum_res_norm_bf16");
+-        dr.f_silu_mul = try dr.mod.function("ergo_dspark_silu_mul_bf16");
+-        dr.f_take_masks = try dr.mod.function("ergo_dspark_take_masks_bf16");
++        dr.f_silu_mul_fused = try dr.mod.function("ergo_dspark_silu_mul_fused_bf16");
+         dr.f_init_prev = try dr.mod.function("ergo_dspark_init_prev");
+         dr.f_markov_argmax = try dr.mod.function("ergo_dspark_markov_local_argmax");
++        dr.f_markov_argmax_q8 = try dr.mod.function("ergo_dspark_markov_local_argmax_q8");
+         dr.f_markov_reduce = try dr.mod.function("ergo_dspark_markov_local_reduce");
+         dr.f_markov_pick = try dr.mod.function("ergo_dspark_markov_pick");
++        dr.f_confidence = try dr.mod.function("ergo_dspark_confidence");
+ 
+         // Precompute RoPE inv_freq [64] for theta=1e6
+         var inv_f: [64]f32 = undefined;
+@@ -202,15 +246,24 @@ pub const Drafter = struct {
+ 
+         var scratch: std.ArrayList(u8) = .empty;
+         defer scratch.deinit(gpa);
++        var q8_buf: std.ArrayList(i8) = .empty;
++        defer q8_buf.deinit(gpa);
++        var sc_buf: std.ArrayList(f32) = .empty;
++        defer sc_buf.deinit(gpa);
++
++        var l_q: [NUM_LAYERS]?[]const u8 = @splat(null);
++        var l_k: [NUM_LAYERS]?[]const u8 = @splat(null);
++        var l_v: [NUM_LAYERS]?[]const u8 = @splat(null);
++        var l_gate: [NUM_LAYERS]?[]const u8 = @splat(null);
++        var l_up: [NUM_LAYERS]?[]const u8 = @splat(null);
+ 
+         const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+         for (sf.names.keys()) |name| {
+             const bytes = (sf.get(name) orelse continue).bytes;
+             if (std.mem.eql(u8, name, "fc.weight")) {
+-                // [H, 5*H] -> output-sharded [local_H, 5*H]
+                 const row_bytes = NUM_TAPS * H * 2;
+                 const off = rank * local_H * row_bytes;
+-                dr.fc = try dr.arena.upload(bytes[off .. off + local_H * row_bytes]);
++                dr.fc = try load_.uploadDense(&dr.arena, gpa, &q8_buf, &sc_buf, bytes[off .. off + local_H * row_bytes], local_H, NUM_TAPS * H, use_q8);
+             } else if (std.mem.eql(u8, name, "hidden_norm.weight")) {
+                 dr.hidden_norm = try dr.arena.upload(bytes);
+             } else if (std.mem.eql(u8, name, "norm.weight")) {
+@@ -218,10 +271,27 @@ pub const Drafter = struct {
+             } else if (std.mem.eql(u8, name, "markov_head.markov_w1.weight")) {
+                 dr.markov_w1 = try dr.arena.upload(bytes);
+             } else if (std.mem.eql(u8, name, "markov_head.markov_w2.weight")) {
+-                // [V, 256] -> vocab-sharded [local_V, 256]
+                 const row_bytes = MARKOV_RANK * 2;
+                 const off = rank * v.local_vocab * row_bytes;
+-                dr.markov_w2 = try dr.arena.upload(bytes[off .. off + v.local_vocab * row_bytes]);
++                dr.markov_w2 = try load_.uploadDense(&dr.arena, gpa, &q8_buf, &sc_buf, bytes[off .. off + v.local_vocab * row_bytes], v.local_vocab, MARKOV_RANK, use_q8);
++            } else if (std.mem.eql(u8, name, "confidence_head.proj.weight")) {
++                const n_el = H + MARKOV_RANK;
++                if (bytes.len == n_el * 2) {
++                    const f32_buf = try gpa.alloc(f32, n_el);
++                    defer gpa.free(f32_buf);
++                    const bf_src = std.mem.bytesAsSlice(u16, bytes);
++                    for (bf_src, 0..) |b, i| {
++                        f32_buf[i] = @bitCast(@as(u32, b) << 16);
++                    }
++                    dr.conf_w = try dr.arena.upload(std.mem.sliceAsBytes(f32_buf));
++                }
++            } else if (std.mem.eql(u8, name, "confidence_head.proj.bias")) {
++                if (bytes.len == 2) {
++                    const b: u16 = std.mem.readInt(u16, bytes[0..2], .little);
++                    dr.conf_bias = @bitCast(@as(u32, b) << 16);
++                } else if (bytes.len == 4) {
++                    dr.conf_bias = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
++                }
+             } else if (std.mem.startsWith(u8, name, "layers.")) {
+                 const rest = name["layers.".len..];
+                 const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
+@@ -239,37 +309,63 @@ pub const Drafter = struct {
+                     L.k_norm = try dr.arena.upload(bytes);
+                 } else if (std.mem.eql(u8, suffix, "self_attn.q_proj.weight")) {
+                     const off = rank * local_q * H * 2;
+-                    L.q = try dr.arena.upload(bytes[off .. off + local_q * H * 2]);
++                    l_q[li] = bytes[off .. off + local_q * H * 2];
+                 } else if (std.mem.eql(u8, suffix, "self_attn.k_proj.weight")) {
+                     const off = rank * local_kv * H * 2;
+-                    L.k = try dr.arena.upload(bytes[off .. off + local_kv * H * 2]);
++                    l_k[li] = bytes[off .. off + local_kv * H * 2];
+                 } else if (std.mem.eql(u8, suffix, "self_attn.v_proj.weight")) {
+                     const off = rank * local_kv * H * 2;
+-                    L.v = try dr.arena.upload(bytes[off .. off + local_kv * H * 2]);
++                    l_v[li] = bytes[off .. off + local_kv * H * 2];
+                 } else if (std.mem.eql(u8, suffix, "self_attn.o_proj.weight")) {
+-                    // [H, H] -> col-sharded [H, local_q]
+                     try sliceColsBf16(gpa, &scratch, bytes, H, H, rank * local_q, local_q);
+-                    L.o = try dr.arena.upload(scratch.items);
++                    L.o = try load_.uploadDense(&dr.arena, gpa, &q8_buf, &sc_buf, scratch.items, H, local_q, use_q8);
+                 } else if (std.mem.eql(u8, suffix, "mlp.gate_proj.weight")) {
+                     const off = rank * local_inter * H * 2;
+-                    L.gate = try dr.arena.upload(bytes[off .. off + local_inter * H * 2]);
++                    l_gate[li] = bytes[off .. off + local_inter * H * 2];
+                 } else if (std.mem.eql(u8, suffix, "mlp.up_proj.weight")) {
+                     const off = rank * local_inter * H * 2;
+-                    L.up = try dr.arena.upload(bytes[off .. off + local_inter * H * 2]);
++                    l_up[li] = bytes[off .. off + local_inter * H * 2];
+                 } else if (std.mem.eql(u8, suffix, "mlp.down_proj.weight")) {
+                     try sliceColsBf16(gpa, &scratch, bytes, H, INTER, rank * local_inter, local_inter);
+-                    L.down = try dr.arena.upload(scratch.items);
++                    L.down = try load_.uploadDense(&dr.arena, gpa, &q8_buf, &sc_buf, scratch.items, H, local_inter, use_q8);
+                 }
+             }
+         }
+-        if (dr.fc == 0 or dr.hidden_norm == 0 or dr.norm == 0 or dr.markov_w1 == 0 or dr.markov_w2 == 0) {
++        for (0..NUM_LAYERS) |li| {
++            const L = &dr.layers[li];
++            const qb = l_q[li] orelse return error.MissingDsparkWeights;
++            const kb = l_k[li] orelse return error.MissingDsparkWeights;
++            const vb = l_v[li] orelse return error.MissingDsparkWeights;
++            const gb = l_gate[li] orelse return error.MissingDsparkWeights;
++            const ub = l_up[li] orelse return error.MissingDsparkWeights;
++
++            scratch.clearRetainingCapacity();
++            try scratch.appendSlice(gpa, qb);
++            try scratch.appendSlice(gpa, kb);
++            try scratch.appendSlice(gpa, vb);
++            const qkv_rows = local_q + 2 * local_kv;
++            L.wqkv = try load_.uploadDense(&dr.arena, gpa, &q8_buf, &sc_buf, scratch.items, qkv_rows, H, use_q8);
++            L.wkv = .{
++                .ptr = L.wqkv.ptr + local_q * H * (if (use_q8) @as(usize, 1) else 2),
++                .scale = if (use_q8) (L.wqkv.scale + local_q * 4) else 0,
++                .is_q8 = use_q8,
++            };
++
++            scratch.clearRetainingCapacity();
++            try scratch.appendSlice(gpa, gb);
++            try scratch.appendSlice(gpa, ub);
++            L.wgateup = try load_.uploadDense(&dr.arena, gpa, &q8_buf, &sc_buf, scratch.items, 2 * local_inter, H, use_q8);
++        }
++
++        if (dr.fc.ptr == 0 or dr.hidden_norm == 0 or dr.norm == 0 or dr.markov_w1 == 0 or dr.markov_w2.ptr == 0) {
+             return error.MissingDsparkWeights;
+         }
+         for (dr.layers) |L| {
+-            if (L.q == 0 or L.k == 0 or L.v == 0 or L.o == 0 or L.gate == 0 or L.up == 0 or L.down == 0) {
++            if (L.wqkv.ptr == 0 or L.o.ptr == 0 or L.wgateup.ptr == 0 or L.down.ptr == 0) {
+                 return error.MissingDsparkWeights;
+             }
+         }
++        dr.has_conf = (dr.conf_w != 0) and envBoolDefault("TF_ERGO_DSPARK_CONF", true);
+ 
+         // Allocate BF16 KV ring: [slots, RING, local_kv_heads, 128] per layer
+         const kv_before = dr.arena.total;
+@@ -281,13 +377,12 @@ pub const Drafter = struct {
+         dr.kv_bytes = dr.arena.total - kv_before;
+ 
+         // Allocate scratch buffers
+-        const max_draft_rows = MAX_STREAMS * BLOCK;
++        const max_draft_rows = MAX_STREAMS * DRAFT_BLOCK;
+         dr.tapbuf = try dr.arena.alloc(fwd.MAX_ROWS * NUM_TAPS * H * 2);
+         dr.fc_part = try dr.arena.alloc(fwd.MAX_ROWS * local_H * 2);
+         dr.fc_recv = try dr.arena.alloc(world * fwd.MAX_ROWS * local_H * 2);
+         dr.ctx_h = try dr.arena.alloc(fwd.MAX_ROWS * H * 2);
+-        dr.ctx_k = try dr.arena.alloc(fwd.MAX_ROWS * local_kv * 2);
+-        dr.ctx_v = try dr.arena.alloc(fwd.MAX_ROWS * local_kv * 2);
++        dr.ctx_kv = try dr.arena.alloc(fwd.MAX_ROWS * 2 * local_kv * 2);
+ 
+         dr.in_tok = try dr.arena.alloc(MAX_STREAMS * 8);
+         dr.in_pos0 = try dr.arena.alloc(MAX_STREAMS * 4);
+@@ -299,44 +394,48 @@ pub const Drafter = struct {
+         dr.mask_emb = try dr.arena.alloc(H * 4);
+         dr.x_res = try dr.arena.alloc(max_draft_rows * H * 4);
+         dr.h_bf16 = try dr.arena.alloc(max_draft_rows * H * 2);
+-        dr.q_raw = try dr.arena.alloc(max_draft_rows * local_q * 2);
++        dr.qkv_raw = try dr.arena.alloc(max_draft_rows * (local_q + 2 * local_kv) * 2);
+         dr.q_rot = try dr.arena.alloc(max_draft_rows * local_q * 2);
+-        dr.k_raw = try dr.arena.alloc(max_draft_rows * local_kv * 2);
+-        dr.v_raw = try dr.arena.alloc(max_draft_rows * local_kv * 2);
++        dr.attn_pout = try dr.arena.alloc(MAX_ATTN_NCH * max_draft_rows * local_q * 4);
++        dr.attn_pml = try dr.arena.alloc(MAX_ATTN_NCH * max_draft_rows * v.n_heads * 2 * 4);
+         dr.attn_out = try dr.arena.alloc(max_draft_rows * local_q * 2);
+-        dr.gate_buf = try dr.arena.alloc(max_draft_rows * local_inter * 2);
+-        dr.up_buf = try dr.arena.alloc(max_draft_rows * local_inter * 2);
++        dr.gateup_buf = try dr.arena.alloc(max_draft_rows * 2 * local_inter * 2);
++        dr.mlp_act = try dr.arena.alloc(max_draft_rows * local_inter * 2);
+         dr.part_bf16 = try dr.arena.alloc(max_draft_rows * H * 2);
+         dr.recv_bf16 = try dr.arena.alloc(world * max_draft_rows * H * 2);
+-        dr.h_masks = try dr.arena.alloc(MAX_STREAMS * DRAFTS * H * 2);
+         dr.base_logits = try dr.arena.alloc(MAX_STREAMS * DRAFTS * v.local_vocab * 4);
+         dr.prev_tok = try dr.arena.alloc(MAX_STREAMS * 4);
+-        dr.part_best = try dr.arena.alloc(MAX_STREAMS * 64 * 2 * 4);
++        dr.part_best = try dr.arena.alloc(MAX_STREAMS * MARKOV_PARTS * 2 * 4);
+         dr.local_best = try dr.arena.alloc(MAX_STREAMS * 4 * 4);
+         dr.all_best = try dr.arena.alloc(world * MAX_STREAMS * 4 * 4);
+         dr.out_drafts = try dr.arena.alloc(MAX_STREAMS * DRAFTS * 4);
++        dr.out_conf = try dr.arena.alloc(MAX_STREAMS * DRAFTS * 4);
+ 
+-        // Precompute mask_emb (F32 [H]) once from target's sharded tok_emb[MASK_TOKEN_ID]
+         try dr.initMaskEmb(s);
+ 
+         const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
+         if (rank == 0) {
+-            std.log.info("ergo dspark: loaded {s} in {d:.2}s ({d:.2} GiB total, {d:.2} GiB BF16 KV for {d} slots x {d} ring, block={d})", .{
++            std.log.info("ergo dspark: loaded {s} in {d:.2}s ({d:.2} GiB total, {s}, {d:.2} GiB BF16 KV, draft_block={d}, verify_block={d}, causal={s}, conf_head={s}, tap_shift={d})", .{
+                 dir,
+                 dt,
+                 @as(f64, @floatFromInt(dr.arena.total)) / (1 << 30),
++                if (use_q8) "q8+fused+tc" else "bf16+fused+tc",
+                 @as(f64, @floatFromInt(dr.kv_bytes)) / (1 << 30),
+-                m.slots,
+-                RING,
++                DRAFT_BLOCK,
+                 BLOCK,
++                if (dr.is_causal) "on" else "off",
++                if (dr.has_conf) "on" else "off",
++                dr.tap_shift,
+             });
+         }
+         return dr;
+     }
+ 
+     pub fn deinit(dr: *Drafter) void {
+-        for (&dr.graphs) |*g| {
+-            if (g.*) |*exec| exec.deinit();
++        for (&dr.graphs) |*row| {
++            for (row) |*g| {
++                if (g.*) |*exec| exec.deinit();
++            }
+         }
+         dr.arena.deinit();
+         dr.mod.unload();
+@@ -363,7 +462,6 @@ pub const Drafter = struct {
+             try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.mask_emb, dr.anc_part, H * 4, s.handle), "dspark mask copy");
+         } else {
+             try m.comm.?.allGather(dr.anc_part, dr.anc_recv, H, .f32, s.handle);
+-            // Use f_embed_block with S=1, B=1 just to sum 4 ranks into dr.mask_emb (x_out)!
+             var a: Args = .{};
+             a.add(dr.anc_recv);
+             a.add(dr.mask_emb);
+@@ -375,7 +473,7 @@ pub const Drafter = struct {
+             a.add(ci(H));
+             a.add(ci(m.w.world));
+             a.add(RMS_EPS);
+-            try cuda.launch.launch(dr.f_embed_block, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++            try cuda.launch.launch(dr.f_embed_block, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+         }
+         try s.synchronize();
+     }
+@@ -390,7 +488,7 @@ pub const Drafter = struct {
+         a.add(ci(H));
+         a.add(ci(NUM_TAPS));
+         a.add(ci(tap_idx));
+-        try cuda.launch.launch(dr.f_tap, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++        try cuda.launch.launch(dr.f_tap, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+     }
+ 
+     /// Project the 5 tapped hidden states through fc + hidden_norm and append context K/V to all 5 drafter layers.
+@@ -404,7 +502,7 @@ pub const Drafter = struct {
+         const local_kv = v.n_kv_heads * cfg.head_dim;
+ 
+         // 1. fc: [rows, 5*H] @ [local_H, 5*H]^T -> fc_part [rows, local_H]
+-        try m.gemms.run(s, dr.tapbuf, dr.fc, dr.fc_part, rows, local_H, NUM_TAPS * H, .bf16);
++        try m.runDense(s, dr.tapbuf, dr.fc, dr.fc_part, rows, local_H, NUM_TAPS * H, .bf16);
+         if (world == 1) {
+             try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.fc_recv, dr.fc_part, rows * local_H * 2, s.handle), "dspark fc self");
+         } else {
+@@ -419,18 +517,15 @@ pub const Drafter = struct {
+             a.add(ci(local_H));
+             a.add(ci(world));
+             a.add(RMS_EPS);
+-            try cuda.launch.launch(dr.f_unpack_norm, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++            try cuda.launch.launch(dr.f_unpack_norm, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+         }
+ 
+-        // 2. Project context K, V into each drafter layer's BF16 ring
++        // 2. Single fused wkv projection per drafter layer -> qk_rope into BF16 ring!
+         for (0..NUM_LAYERS) |li| {
+             const L = dr.layers[li];
+-            try m.gemms.run(s, dr.ctx_h, L.k, dr.ctx_k, rows, local_kv, H, .bf16);
+-            try m.gemms.run(s, dr.ctx_h, L.v, dr.ctx_v, rows, local_kv, H, .bf16);
++            try m.runDense(s, dr.ctx_h, L.wkv, dr.ctx_kv, rows, 2 * local_kv, H, .bf16);
+             var a: Args = .{};
+-            a.add(@as(u64, 0)); // q_in = null
+-            a.add(dr.ctx_k);
+-            a.add(dr.ctx_v);
++            a.add(dr.ctx_kv);
+             a.add(@as(u64, 0)); // q_norm = null
+             a.add(L.k_norm);
+             a.add(dr.inv_freq);
+@@ -440,7 +535,7 @@ pub const Drafter = struct {
+             a.add(dr.kc[li]);
+             a.add(dr.vc[li]);
+             a.add(ci(rows));
+-            a.add(ci(0));
++            a.add(ci(0)); // n_q = 0 -> packed [K, V]
+             a.add(ci(v.n_kv_heads));
+             a.add(ci(RING));
+             a.add(RMS_EPS);
+@@ -448,7 +543,7 @@ pub const Drafter = struct {
+         }
+     }
+ 
+-    fn runDraft(dr: *Drafter, s: Stream, S: usize) !void {
++    fn runDraft(dr: *Drafter, s: Stream, S: usize, attn_bucket: usize) !void {
+         const m = dr.m;
+         const cfg = m.w.cfg;
+         const v = m.w.view;
+@@ -457,10 +552,12 @@ pub const Drafter = struct {
+         const local_q = v.n_heads * cfg.head_dim;
+         const local_kv = v.n_kv_heads * cfg.head_dim;
+         const local_inter = INTER / world;
+-        const n = S * BLOCK;
++        const n = S * DRAFT_BLOCK;
++        const nch = attnNchOf(attn_bucket);
+         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+ 
+         // 1. Anchor token embeddings (target sharded F32 tok_emb -> allGather -> block [S * 8, H])
++        //    b=0: anchor at pos0; b=1..7: mask_emb at pos0+1..pos0+7.
+         {
+             var a: Args = .{};
+             a.add(dr.in_tok);
+@@ -485,24 +582,20 @@ pub const Drafter = struct {
+             a.add(dr.x_res);
+             a.add(dr.h_bf16);
+             a.add(ci(S));
+-            a.add(ci(BLOCK));
++            a.add(ci(DRAFT_BLOCK));
+             a.add(ci(H));
+             a.add(ci(world));
+             a.add(RMS_EPS);
+-            try cuda.launch.launch(dr.f_embed_block, .{ .grid = .{ .x = u(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++            try cuda.launch.launch(dr.f_embed_block, .{ .grid = .{ .x = u(n), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+         }
+ 
+-        // 2. 5 Qwen3 decoder layers
++        // 2. 5 Qwen3 decoder layers on all S * 8 query rows (Q8 fused wqkv + TC GQA block-attention + Q8 fused wgateup)
+         for (0..NUM_LAYERS) |li| {
+             const L = dr.layers[li];
+-            try m.gemms.run(s, dr.h_bf16, L.q, dr.q_raw, n, local_q, H, .bf16);
+-            try m.gemms.run(s, dr.h_bf16, L.k, dr.k_raw, n, local_kv, H, .bf16);
+-            try m.gemms.run(s, dr.h_bf16, L.v, dr.v_raw, n, local_kv, H, .bf16);
++            try m.runDense(s, dr.h_bf16, L.wqkv, dr.qkv_raw, n, local_q + 2 * local_kv, H, .bf16);
+             {
+                 var a: Args = .{};
+-                a.add(dr.q_raw);
+-                a.add(dr.k_raw);
+-                a.add(dr.v_raw);
++                a.add(dr.qkv_raw);
+                 a.add(L.q_norm);
+                 a.add(L.k_norm);
+                 a.add(dr.inv_freq);
+@@ -525,17 +618,32 @@ pub const Drafter = struct {
+                 a.add(dr.vc[li]);
+                 a.add(dr.in_pos0);
+                 a.add(dr.in_slot);
++                a.add(dr.attn_pout);
++                a.add(dr.attn_pml);
+                 a.add(dr.attn_out);
+                 a.add(ci(S));
+-                a.add(ci(BLOCK));
++                a.add(ci(DRAFT_BLOCK));
+                 a.add(ci(v.n_heads));
+                 a.add(ci(v.n_kv_heads));
+                 a.add(ci(WINDOW));
+                 a.add(ci(RING));
++                a.add(ci(nch));
+                 a.add(scale);
+-                try cuda.launch.launch(dr.f_attn, .{ .grid = .{ .x = u(n), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                a.add(ci(if (dr.is_causal) 1 else 0));
++                try cuda.launch.launch(dr.f_attn_tc, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(S), .z = u(nch) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            }
++            if (nch > 1) {
++                var a: Args = .{};
++                a.add(dr.attn_pout);
++                a.add(dr.attn_pml);
++                a.add(dr.attn_out);
++                a.add(ci(S));
++                a.add(ci(DRAFT_BLOCK));
++                a.add(ci(v.n_heads));
++                a.add(ci(nch));
++                try cuda.launch.launch(dr.f_attn_merge, .{ .grid = .{ .x = u(n), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+             }
+-            try m.gemms.run(s, dr.attn_out, L.o, dr.part_bf16, n, H, local_q, .bf16);
++            try m.runDense(s, dr.attn_out, L.o, dr.part_bf16, n, H, local_q, .bf16);
+             if (world == 1) {
+                 try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.recv_bf16, dr.part_bf16, n * H * 2, s.handle), "dspark o self");
+             } else {
+@@ -551,22 +659,21 @@ pub const Drafter = struct {
+                 a.add(ci(H));
+                 a.add(ci(world));
+                 a.add(RMS_EPS);
+-                try cuda.launch.launch(dr.f_sum_res_norm, .{ .grid = .{ .x = u(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                try cuda.launch.launch(dr.f_sum_res_norm, .{ .grid = .{ .x = u(n), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+             }
+ 
+-            // SwiGLU MLP
+-            try m.gemms.run(s, dr.h_bf16, L.gate, dr.gate_buf, n, local_inter, H, .bf16);
+-            try m.gemms.run(s, dr.h_bf16, L.up, dr.up_buf, n, local_inter, H, .bf16);
++            // Fused SwiGLU MLP
++            try m.runDense(s, dr.h_bf16, L.wgateup, dr.gateup_buf, n, 2 * local_inter, H, .bf16);
+             {
+-                const n_el = n * local_inter;
+                 var a: Args = .{};
+-                a.add(dr.gate_buf);
+-                a.add(dr.up_buf);
+-                a.add(dr.gate_buf);
+-                a.add(ci(n_el));
+-                try cuda.launch.launch(dr.f_silu_mul, .{ .grid = .{ .x = u((n_el + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                a.add(dr.gateup_buf);
++                a.add(dr.mlp_act);
++                a.add(ci(n));
++                a.add(ci(local_inter));
++                const n8 = local_inter >> 3;
++                try cuda.launch.launch(dr.f_silu_mul_fused, .{ .grid = .{ .x = u((n8 + 255) / 256), .y = u(n), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+             }
+-            try m.gemms.run(s, dr.gate_buf, L.down, dr.part_bf16, n, H, local_inter, .bf16);
++            try m.runDense(s, dr.mlp_act, L.down, dr.part_bf16, n, H, local_inter, .bf16);
+             if (world == 1) {
+                 try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.recv_bf16, dr.part_bf16, n * H * 2, s.handle), "dspark dn self");
+             } else {
+@@ -583,24 +690,14 @@ pub const Drafter = struct {
+                 a.add(ci(H));
+                 a.add(ci(world));
+                 a.add(RMS_EPS);
+-                try cuda.launch.launch(dr.f_sum_res_norm, .{ .grid = .{ .x = u(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                try cuda.launch.launch(dr.f_sum_res_norm, .{ .grid = .{ .x = u(n), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+             }
+         }
+ 
+-        // 3. Extract 7 mask rows per stream -> target sharded lm_head -> base_logits [S * 7, local_V]
+-        const n1 = S * DRAFTS;
+-        {
+-            var a: Args = .{};
+-            a.add(dr.h_bf16);
+-            a.add(dr.h_masks);
+-            a.add(ci(S));
+-            a.add(ci(BLOCK));
+-            a.add(ci(H));
+-            try cuda.launch.launch(dr.f_take_masks, .{ .grid = .{ .x = u(n1), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+-        }
+-        try m.runDense(s, dr.h_masks, m.w.lm_head, dr.base_logits, n1, v.local_vocab, H, .f32);
++        // 3. sample_from_anchor = true: ALL S * 8 rows (0=anchor .. 7=mask7) go directly to target sharded lm_head!
++        try m.runDense(s, dr.h_bf16, m.w.lm_head, dr.base_logits, n, v.local_vocab, H, .f32);
+ 
+-        // 4. Exact Vanilla Markov sequential walk over k = 0..6
++        // 4. Exact Vanilla Markov sequential walk over k = 0..7 (streaming Q8 when dense_q8)
+         {
+             var a: Args = .{};
+             a.add(dr.in_tok);
+@@ -609,11 +706,12 @@ pub const Drafter = struct {
+             try cuda.launch.launch(dr.f_init_prev, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+         }
+         for (0..DRAFTS) |k| {
+-            {
++            if (dr.markov_w2.is_q8) {
+                 var a: Args = .{};
+                 a.add(dr.base_logits);
+                 a.add(dr.markov_w1);
+-                a.add(dr.markov_w2);
++                a.add(dr.markov_w2.ptr);
++                a.add(dr.markov_w2.scale);
+                 a.add(dr.prev_tok);
+                 a.add(dr.part_best);
+                 a.add(ci(S));
+@@ -621,15 +719,28 @@ pub const Drafter = struct {
+                 a.add(ci(k));
+                 a.add(ci(v.local_vocab));
+                 a.add(ci(m.w.rank * v.local_vocab));
+-                try cuda.launch.launch(dr.f_markov_argmax, .{ .grid = .{ .x = 64, .y = u(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                try cuda.launch.launch(dr.f_markov_argmax_q8, .{ .grid = .{ .x = u(MARKOV_PARTS), .y = u(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++            } else {
++                var a: Args = .{};
++                a.add(dr.base_logits);
++                a.add(dr.markov_w1);
++                a.add(dr.markov_w2.ptr);
++                a.add(dr.prev_tok);
++                a.add(dr.part_best);
++                a.add(ci(S));
++                a.add(ci(DRAFTS));
++                a.add(ci(k));
++                a.add(ci(v.local_vocab));
++                a.add(ci(m.w.rank * v.local_vocab));
++                try cuda.launch.launch(dr.f_markov_argmax, .{ .grid = .{ .x = u(MARKOV_PARTS), .y = u(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+             }
+             {
+                 var a: Args = .{};
+                 a.add(dr.part_best);
+                 a.add(dr.local_best);
+                 a.add(ci(S));
+-                a.add(ci(64));
+-                try cuda.launch.launch(dr.f_markov_reduce, .{ .grid = .{ .x = u(S), .y = 1, .z = 1 }, .block = .{ .x = 64, .y = 1, .z = 1 } }, s, &a);
++                a.add(ci(MARKOV_PARTS));
++                try cuda.launch.launch(dr.f_markov_reduce, .{ .grid = .{ .x = u(S), .y = 1, .z = 1 }, .block = .{ .x = u(MARKOV_PARTS), .y = 1, .z = 1 } }, s, &a);
+             }
+             if (world == 1) {
+                 try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.all_best, dr.local_best, S * 4 * 4, s.handle), "dspark markov self");
+@@ -648,43 +759,63 @@ pub const Drafter = struct {
+                 try cuda.launch.launch(dr.f_markov_pick, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+             }
+         }
++
++        // 5. Confidence head: per-position acceptance probability sigmoid(proj([h_bf16[k], markov_w1[prev_k]]))
++        if (dr.has_conf) {
++            var a: Args = .{};
++            a.add(dr.h_bf16);
++            a.add(dr.markov_w1);
++            a.add(dr.in_tok);
++            a.add(dr.out_drafts);
++            a.add(dr.conf_w);
++            a.add(dr.conf_bias);
++            a.add(dr.out_conf);
++            a.add(ci(S));
++            a.add(ci(DRAFTS));
++            a.add(ci(H));
++            try cuda.launch.launch(dr.f_confidence, .{ .grid = .{ .x = u(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++        }
+     }
+ 
+-    pub fn draft(dr: *Drafter, s: Stream, tokens: []const i64, pos0: []const u32, slots: []const u32, out: []i32) !void {
++    pub fn draft(dr: *Drafter, s: Stream, tokens: []const i64, pos0: []const u32, slots: []const u32, out: []i32, out_conf: []f32) !void {
+         const S = tokens.len;
+         if (S == 0 or S > MAX_STREAMS) return error.TooManyStreams;
+         var pz: [MAX_STREAMS]i32 = undefined;
+         var sz: [MAX_STREAMS]i32 = undefined;
+-        var rp: [MAX_STREAMS * BLOCK]i32 = undefined;
+-        var rs: [MAX_STREAMS * BLOCK]i32 = undefined;
++        var rp: [MAX_STREAMS * DRAFT_BLOCK]i32 = undefined;
++        var rs: [MAX_STREAMS * DRAFT_BLOCK]i32 = undefined;
++        var max_end: usize = DRAFT_BLOCK;
+         for (0..S) |i| {
+             pz[i] = @intCast(pos0[i]);
+             sz[i] = @intCast(slots[i]);
+-            for (0..BLOCK) |b| {
+-                rp[i * BLOCK + b] = @intCast(pos0[i] + b);
+-                rs[i * BLOCK + b] = @intCast(slots[i]);
++            const end_p = @as(usize, pos0[i]) + DRAFT_BLOCK;
++            if (end_p > max_end) max_end = end_p;
++            for (0..DRAFT_BLOCK) |b| {
++                rp[i * DRAFT_BLOCK + b] = @intCast(pos0[i] + b);
++                rs[i * DRAFT_BLOCK + b] = @intCast(slots[i]);
+             }
+         }
++        const ab = attnBucketOf(max_end);
+         try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.in_tok, tokens.ptr, S * 8, s.handle), "dspark in_tok");
+         try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.in_pos0, &pz, S * 4, s.handle), "dspark in_pos0");
+         try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.in_slot, &sz, S * 4, s.handle), "dspark in_slot");
+-        try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rpos, &rp, S * BLOCK * 4, s.handle), "dspark rpos");
+-        try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rslot, &rs, S * BLOCK * 4, s.handle), "dspark rslot");
++        try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rpos, &rp, S * DRAFT_BLOCK * 4, s.handle), "dspark rpos");
++        try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rslot, &rs, S * DRAFT_BLOCK * 4, s.handle), "dspark rslot");
+ 
+         if (dr.no_graph) {
+-            try dr.runDraft(s, S);
+-        } else if (dr.graphs[S]) |*exec| {
++            try dr.runDraft(s, S, ab);
++        } else if (dr.graphs[S][ab]) |*exec| {
+             try exec.launchOn(s);
+         } else {
+-            try dr.runDraft(s, S);
++            try dr.runDraft(s, S, ab);
+             try s.synchronize();
+             try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.in_tok, tokens.ptr, S * 8, s.handle), "dspark in_tok");
+             try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.in_pos0, &pz, S * 4, s.handle), "dspark in_pos0");
+             try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.in_slot, &sz, S * 4, s.handle), "dspark in_slot");
+-            try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rpos, &rp, S * BLOCK * 4, s.handle), "dspark rpos");
+-            try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rslot, &rs, S * BLOCK * 4, s.handle), "dspark rslot");
++            try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rpos, &rp, S * DRAFT_BLOCK * 4, s.handle), "dspark rpos");
++            try dr.d.check(dr.d.api.cuMemcpyHtoDAsync_v2(dr.rslot, &rs, S * DRAFT_BLOCK * 4, s.handle), "dspark rslot");
+             try cuda.graph.beginCapture(s, .thread_local);
+-            dr.runDraft(s, S) catch |err| {
++            dr.runDraft(s, S, ab) catch |err| {
+                 if (cuda.graph.endCapture(s)) |g| {
+                     var gg = g;
+                     gg.deinit();
+@@ -693,10 +824,15 @@ pub const Drafter = struct {
+             };
+             var g = try cuda.graph.endCapture(s);
+             defer g.deinit();
+-            dr.graphs[S] = try g.instantiate();
+-            try dr.graphs[S].?.launchOn(s);
++            dr.graphs[S][ab] = try g.instantiate();
++            try dr.graphs[S][ab].?.launchOn(s);
+         }
+         try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(out.ptr, dr.out_drafts, S * DRAFTS * 4, s.handle), "dspark out");
++        if (dr.has_conf) {
++            try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(out_conf.ptr, dr.out_conf, S * DRAFTS * 4, s.handle), "dspark conf");
++        } else {
++            @memset(out_conf[0 .. S * DRAFTS], 0.5);
++        }
+         try s.synchronize();
+     }
+ 
+diff --git a/zig/src/families/ergo/engine.zig b/zig/src/families/ergo/engine.zig
+index ff5e00d3..4dd956aa 100644
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -153,14 +153,14 @@ pub const Engine = struct {
+         try e.s.synchronize();
+     }
+ 
+-    pub fn draft(e: *Engine, tokens: []const i64, pos0: []const u32, slots: []const u32, out: []i32) !void {
++    pub fn draft(e: *Engine, tokens: []const i64, pos0: []const u32, slots: []const u32, out: []i32, out_conf: []f32) !void {
+         const dr = e.dr orelse return error.NoDraftHead;
+         const S = tokens.len;
+         e.words.clearRetainingCapacity();
+         try e.words.appendSlice(e.gpa, &.{ @backingInt(Op.draft), @intCast(S) });
+         for (0..S) |i| try e.words.appendSlice(e.gpa, &.{ tokens[i], pos0[i], slots[i] });
+         try e.send(e.words.items);
+-        try dr.draft(e.s, tokens, pos0, slots, out);
++        try dr.draft(e.s, tokens, pos0, slots, out, out_conf);
+     }
+ 
+     /// Worker rank (1..3) replay loop: reads plan words from rank 0 and executes identically.
+@@ -215,12 +215,13 @@ pub const Engine = struct {
+                     var pos0: [dspark.MAX_STREAMS]u32 = undefined;
+                     var slots: [dspark.MAX_STREAMS]u32 = undefined;
+                     var dummy_out: [dspark.MAX_STREAMS * dspark.DRAFTS]i32 = undefined;
++                    var dummy_conf: [dspark.MAX_STREAMS * dspark.DRAFTS]f32 = undefined;
+                     for (0..S) |i| {
+                         toks[i] = w[2 + 3 * i];
+                         pos0[i] = @intCast(w[2 + 3 * i + 1]);
+                         slots[i] = @intCast(w[2 + 3 * i + 2]);
+                     }
+-                    try dr.draft(e.s, toks[0..S], pos0[0..S], slots[0..S], &dummy_out);
++                    try dr.draft(e.s, toks[0..S], pos0[0..S], slots[0..S], &dummy_out, &dummy_conf);
+                 },
+                 .hello => {},
+             }
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index a0395515..b9f81688 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -150,6 +150,11 @@ pub const Model = struct {
+     f_exl3_r1_dn_k6_fused: cuda.Function,
+     f_exl3_grp_k4: cuda.Function,
+     f_exl3_grp_k6: cuda.Function,
++    f_exl3_grp_up_k4_fused: cuda.Function,
++    f_exl3_grp_dn_k6_fused: cuda.Function,
++    s_aux: Stream,
++    ev_fork: cuda.Event,
++    ev_join: cuda.Event,
+     m_glue: cuda.Module,
+     m_attn: cuda.Module,
+     m_sample: cuda.Module,
+@@ -163,6 +168,7 @@ pub const Model = struct {
+     f_relu2: cuda.Function,
+     f_router_gemv1: cuda.Function,
+     f_router_gemv4: cuda.Function,
++    f_router_gemv9: cuda.Function,
+     f_router: cuda.Function,
+     f_rot_shared: cuda.Function,
+     f_up_epi: cuda.Function,
+@@ -180,6 +186,9 @@ pub const Model = struct {
+     f_q8_gemv8_bf16: cuda.Function,
+     f_q8_gemv8_f32: cuda.Function,
+     f_q8_gemv8_relu2_bf16: cuda.Function,
++    f_q8_gemv9_bf16: cuda.Function,
++    f_q8_gemv9_f32: cuda.Function,
++    f_q8_gemv9_relu2_bf16: cuda.Function,
+     f_q8_deq_bf16: cuda.Function,
+     f_local_argmax_f32: cuda.Function,
+     f_merge_argmax: cuda.Function,
+@@ -240,6 +249,14 @@ pub const Model = struct {
+         m.f_exl3_r1_dn_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_dn_k6_fused");
+         m.f_exl3_grp_k4 = try m.exl3_ex.mod.function("ergo_exl3_grouped_k4");
+         m.f_exl3_grp_k6 = try m.exl3_ex.mod.function("ergo_exl3_grouped_k6");
++        m.f_exl3_grp_up_k4_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k4_fused");
++        m.f_exl3_grp_dn_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_dn_k6_fused");
++        m.s_aux = try Stream.init(d, false);
++        errdefer m.s_aux.deinit();
++        m.ev_fork = try cuda.Event.init(d, false);
++        errdefer m.ev_fork.deinit();
++        m.ev_join = try cuda.Event.init(d, false);
++        errdefer m.ev_join.deinit();
+ 
+         m.m_glue = try cuda.Module.load(d, cuda.kernels.ergo_glue);
+         errdefer m.m_glue.unload();
+@@ -257,6 +274,7 @@ pub const Model = struct {
+         m.f_relu2 = try m.m_glue.function("ergo_relu2_bf16");
+         m.f_router_gemv1 = try m.m_glue.function("ergo_router_bf16_gemv1");
+         m.f_router_gemv4 = try m.m_glue.function("ergo_router_bf16_gemv4");
++        m.f_router_gemv9 = try m.m_glue.function("ergo_router_bf16_gemv9");
+         m.f_router = try m.m_glue.function("ergo_sigmoid_topk_router");
+         m.f_rot_shared = try m.m_glue.function("ergo_exl3_rot_in_shared");
+         m.f_up_epi = try m.m_glue.function("ergo_exl3_up_relu2_epilogue");
+@@ -274,6 +292,9 @@ pub const Model = struct {
+         m.f_q8_gemv8_bf16 = try m.m_glue.function("ergo_q8_gemv8_bf16");
+         m.f_q8_gemv8_f32 = try m.m_glue.function("ergo_q8_gemv8_f32");
+         m.f_q8_gemv8_relu2_bf16 = try m.m_glue.function("ergo_q8_gemv8_relu2_bf16");
++        m.f_q8_gemv9_bf16 = try m.m_glue.function("ergo_q8_gemv9_bf16");
++        m.f_q8_gemv9_f32 = try m.m_glue.function("ergo_q8_gemv9_f32");
++        m.f_q8_gemv9_relu2_bf16 = try m.m_glue.function("ergo_q8_gemv9_relu2_bf16");
+         m.f_q8_deq_bf16 = try m.m_glue.function("ergo_q8_dequant_bf16");
+         m.f_local_argmax_f32 = try m.m_glue.function("ergo_local_argmax_f32");
+         m.f_merge_argmax = try m.m_glue.function("ergo_merge_argmax");
+@@ -352,7 +373,7 @@ pub const Model = struct {
+             .sample_rules = try m.arena.alloc(MAX_DECODE_ROWS * @sizeOf(cuda.sample.Rule)),
+             .sample_meta = try m.arena.alloc(MAX_DECODE_ROWS * 4),
+             .sample_scratch = try m.arena.alloc(MAX_DECODE_ROWS * cuda.sample.Draws.row_scratch),
+-            .w_deq = try m.arena.alloc(if (w.dense_q8) 8192 * 8192 * 2 else 16),
++            .w_deq = try m.arena.alloc(if (w.dense_q8) 2048 * 40960 * 2 else 16),
+         };
+         return m;
+     }
+@@ -362,6 +383,9 @@ pub const Model = struct {
+         while (it.next()) |g| g.deinit();
+         m.graphs.deinit(m.gpa);
+         m.gpa.free(m.kv);
++        m.ev_join.deinit();
++        m.ev_fork.deinit();
++        m.s_aux.deinit();
+         m.arena.deinit();
+         m.m_sample.unload();
+         m.m_attn.unload();
+@@ -390,7 +414,7 @@ pub const Model = struct {
+             if (relu2) try m.runRelu2(s, y, rows * n);
+             return;
+         }
+-        if (rows > 8 and n * k <= 8192 * 8192) {
++        if (rows > 16 and n * k <= 2048 * 40960) {
+             var da: Args = .{};
+             da.add(mat.ptr);
+             da.add(mat.scale);
+@@ -423,6 +447,10 @@ pub const Model = struct {
+             const gx = u((n + 7) / 8);
+             const f = if (out == .f32) m.f_q8_gemv4_f32 else if (relu2) m.f_q8_gemv4_relu2_bf16 else m.f_q8_gemv4_bf16;
+             try cuda.launch.launch(f, .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++        } else if (rows == 9) {
++            const gx = u((n + 7) / 8);
++            const f = if (out == .f32) m.f_q8_gemv9_f32 else if (relu2) m.f_q8_gemv9_relu2_bf16 else m.f_q8_gemv9_bf16;
++            try cuda.launch.launch(f, .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+         } else {
+             const gx = u((n + 7) / 8);
+             const f = if (out == .f32) m.f_q8_gemv8_f32 else if (relu2) m.f_q8_gemv8_relu2_bf16 else m.f_q8_gemv8_bf16;
+@@ -644,8 +672,8 @@ pub const Model = struct {
+                 try m.runDenseAct(s, m.b.ffn_act, L.dense_down, m.b.partial, rows, H, v.dense_inter, .bf16, false);
+                 try m.reduceAndResidualNorm(s, rows * H, 0, L.post_ffn_norm, L.post_ffn_res_scale, next_norm, rows, false);
+             } else {
+-                // Router logits: fast streaming BF16 GEMV for rows<=4, cuBLASLt for rows>4
+-                if (rows == 1 or rows <= 4) {
++                // Router logits: fast streaming BF16 GEMV for rows<=9, cuBLASLt for rows>9
++                if (rows <= 9) {
+                     var a: Args = .{};
+                     a.add(m.b.normed);
+                     a.add(L.gate_kernel_t);
+@@ -653,11 +681,18 @@ pub const Model = struct {
+                     a.add(ci(rows));
+                     a.add(ci(cfg.num_experts));
+                     a.add(ci(H));
+-                    const rf = if (rows == 1) m.f_router_gemv1 else m.f_router_gemv4;
++                    const rf = if (rows == 1) m.f_router_gemv1 else if (rows <= 4) m.f_router_gemv4 else m.f_router_gemv9;
+                     try cuda.launch.launch(rf, .{ .grid = .{ .x = u(cfg.num_experts), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                 } else {
+                     try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, rows, cfg.num_experts, H, .f32);
+                 }
++                // Overlap Shared Expert (on s_aux) with Routed Experts (on s) — disjoint outputs & buffers, CUDA-graph safe!
++                try m.ev_fork.record(s);
++                try m.s_aux.wait(m.ev_fork);
++                try m.runDenseAct(m.s_aux, m.b.normed, L.shared_up_t, m.b.ffn_act, rows, v.shared_inter, H, .bf16, true);
++                const shared_dst = m.b.partial + rows * H * 2;
++                try m.runDenseAct(m.s_aux, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false);
++                try m.ev_join.record(m.s_aux);
+                 {
+                     var a: Args = .{};
+                     a.add(m.b.router_logits);
+@@ -815,7 +850,7 @@ pub const Model = struct {
+                                 try cuda.launch.launch(m.f_exl3_r1_dn_k6_fused, .{ .grid = .{ .x = u(maxu), .y = u(H / 128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                         } else {
+-                            // Specialized multi-row (rows=2..255) K2=4 / K2=6 without 15-way switch!
++                            // Fused multi-row (rows=2..255) K2=4 up + K2=6 down (sk=1, 16 KiB SMEM, zero z DRAM traffic, zero epilogue launches!)
+                             {
+                                 var a: Args = .{};
+                                 a.add(m.b.xu);
+@@ -823,28 +858,15 @@ pub const Model = struct {
+                                 a.add(m.b.ex_ids);
+                                 a.add(m.b.ex_count);
+                                 a.add(m.b.ex_members);
+-                                a.add(m.b.z);
++                                a.add(L.experts.svh_up);
++                                a.add(L.experts.suh_dn);
++                                a.add(m.b.xd);
+                                 a.add(ci(H));
+                                 a.add(ci(I));
+-                                a.add(ci(P));
+-                                a.add(ci(up_sk));
+                                 a.add(ci(rows));
+                                 a.add(ci(top_k));
+                                 a.add(ci(top_k)); // xdiv = top_k
+-                                try cuda.launch.launch(m.f_exl3_grp_k4, .{ .grid = .{ .x = u(maxu), .y = u(I / 128), .z = u(up_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+-                            }
+-                            {
+-                                var a: Args = .{};
+-                                a.add(m.b.z);
+-                                a.add(m.b.pick);
+-                                a.add(L.experts.svh_up);
+-                                a.add(L.experts.suh_dn);
+-                                a.add(m.b.xd);
+-                                a.add(ci(P));
+-                                a.add(ci(I));
+-                                a.add(ci(up_sk));
+-                                a.add(ci(v.local_experts));
+-                                try cuda.launch.launch(m.f_up_epi, .{ .grid = .{ .x = u(P), .y = u(I / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                                try cuda.launch.launch(m.f_exl3_grp_up_k4_fused, .{ .grid = .{ .x = u(maxu), .y = u(I / 128), .z = u(mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+                             }
+                             {
+                                 var a: Args = .{};
+@@ -853,27 +875,14 @@ pub const Model = struct {
+                                 a.add(m.b.ex_ids);
+                                 a.add(m.b.ex_count);
+                                 a.add(m.b.ex_members);
+-                                a.add(m.b.z);
++                                a.add(L.experts.svh_dn);
++                                a.add(m.b.ey);
+                                 a.add(ci(I));
+                                 a.add(ci(H));
+-                                a.add(ci(P));
+-                                a.add(ci(dn_sk));
+                                 a.add(ci(rows));
+                                 a.add(ci(top_k));
+                                 a.add(ci(1)); // xdiv = 1
+-                                try cuda.launch.launch(m.f_exl3_grp_k6, .{ .grid = .{ .x = u(maxu), .y = u(H / 128), .z = u(dn_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+-                            }
+-                            {
+-                                var a: Args = .{};
+-                                a.add(m.b.z);
+-                                a.add(m.b.pick);
+-                                a.add(L.experts.svh_dn);
+-                                a.add(m.b.ey);
+-                                a.add(ci(P));
+-                                a.add(ci(H));
+-                                a.add(ci(dn_sk));
+-                                a.add(ci(v.local_experts));
+-                                try cuda.launch.launch(m.f_dn_epi_bf16, .{ .grid = .{ .x = u(P), .y = u(H / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                                try cuda.launch.launch(m.f_exl3_grp_dn_k6_fused, .{ .grid = .{ .x = u(maxu), .y = u(H / 128), .z = u(mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+                             }
+                         }
+                     } else {
+@@ -994,10 +1003,8 @@ pub const Model = struct {
+                     try cuda.launch.launch(m.f_exp_norm_sum_bf16, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+                 }
+ 
+-                // Shared expert (TP4) with fused ReLU^2! -> BF16 partial right after routed_partial
+-                try m.runDenseAct(s, m.b.normed, L.shared_up_t, m.b.ffn_act, rows, v.shared_inter, H, .bf16, true);
+-                const shared_dst = m.b.partial + rows * H * 2;
+-                try m.runDenseAct(s, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false);
++                // Wait for overlapped Shared Expert on s_aux before collective + post_ffn_norm + spherical residual
++                try s.wait(m.ev_join);
+ 
+                 // Collective + post_ffn_norm + precomputed spherical residual + next_norm
+                 try m.reduceAndResidualNorm(s, 2 * rows * H, L.shared_output_norm, L.post_ffn_norm, L.post_ffn_res_scale, next_norm, rows, true);
+@@ -1005,7 +1012,7 @@ pub const Model = struct {
+ 
+             // Record target taps for Ergo-dspark (layers 1, 16, 31, 46, 61)
+             if (m.dr) |dr| {
+-                if (dspark.Drafter.tapIndex(li)) |ti| {
++                if (dr.tapIndex(li)) |ti| {
+                     try dr.tap(s, m.b.res, rows, ti);
+                     if (ti + 1 == dspark.NUM_TAPS) {
+                         try dr.record(s, rows, m.b.pos, m.b.slot);
+diff --git a/zig/src/families/ergo/load.zig b/zig/src/families/ergo/load.zig
+index 2f04efe7..c2172233 100644
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -153,7 +153,30 @@ fn wantDenseQ8() bool {
+     return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false"));
+ }
+ 
+-fn uploadDense(ar: *Arena, gpa: std.mem.Allocator, q8_buf: *std.ArrayList(i8), sc_buf: *std.ArrayList(f32), bf16_bytes: []const u8, rows: usize, cols: usize, use_q8: bool) !DenseMat {
++fn uploadSphericalCoefs(ar: *Arena, gpa: std.mem.Allocator, coef_buf: *std.ArrayList(f32), scale_bytes: []const u8) !u64 {
++    const src = std.mem.bytesAsSlice(f32, scale_bytes);
++    try coef_buf.resize(gpa, src.len * 2);
++    const dst = coef_buf.items;
++    for (src, 0..) |s, i| {
++        const sig: f32 = if (s >= 0.0)
++            1.0 / (1.0 + @exp(-s))
++        else blk: {
++            const ep = @exp(s);
++            break :blk ep / (1.0 + ep);
++        };
++        const rc: f32 = if (s < 1.0)
++            @sqrt(@max(1.0 - sig * sig, 0.0))
++        else blk: {
++            const es = @exp(-s);
++            break :blk sig * @sqrt(2.0 * es + es * es);
++        };
++        dst[2 * i] = sig;
++        dst[2 * i + 1] = rc;
++    }
++    return ar.upload(std.mem.sliceAsBytes(dst));
++}
++
++pub fn uploadDense(ar: *Arena, gpa: std.mem.Allocator, q8_buf: *std.ArrayList(i8), sc_buf: *std.ArrayList(f32), bf16_bytes: []const u8, rows: usize, cols: usize, use_q8: bool) !DenseMat {
+     if (!use_q8) {
+         return .{ .ptr = try ar.upload(bf16_bytes), .scale = 0, .is_q8 = false };
+     }
+@@ -298,6 +321,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, model_dir
+     defer q8_buf.deinit(gpa);
+     var sc_buf: std.ArrayList(f32) = .empty;
+     defer sc_buf.deinit(gpa);
++    var coef_buf: std.ArrayList(f32) = .empty;
++    defer coef_buf.deinit(gpa);
+ 
+     const files = try core.checkpoint.shardFiles(gpa, io, model_dir);
+     defer core.checkpoint.freeShardFiles(gpa, files);
+@@ -352,13 +377,13 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, model_dir
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{li}))) |t|
+                 L.post_attention_norm = try w.arena.upload(t.bytes);
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_residual.scale", .{li}))) |t|
+-                L.post_attention_res_scale = try w.arena.upload(t.bytes);
++                L.post_attention_res_scale = try uploadSphericalCoefs(&w.arena, gpa, &coef_buf, t.bytes);
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{li}))) |t|
+                 L.ffn_norm = try w.arena.upload(t.bytes);
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_norm.weight", .{li}))) |t|
+                 L.post_ffn_norm = try w.arena.upload(t.bytes);
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{li}))) |t|
+-                L.post_ffn_res_scale = try w.arena.upload(t.bytes);
++                L.post_ffn_res_scale = try uploadSphericalCoefs(&w.arena, gpa, &coef_buf, t.bytes);
+ 
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv.weight", .{li}))) |t| {
+                 const q_rows_l = view.n_heads * cfg.head_dim;
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 6f3d1f20..267f05bc 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -64,6 +64,7 @@ const Lane = struct {
+     filled: usize = 0,
+     first_handle: u64 = 0,
+     held: [dspark.DRAFTS]u32 = @splat(0),
++    held_conf: [dspark.DRAFTS]f32 = @splat(0.5),
+     nheld: u32 = 0,
+ };
+ 
+@@ -88,9 +89,10 @@ pub const Lanes = struct {
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+     costs: [max_window]lanes.config.Cost = undefined,
+-    shared: [31]lanes.config.Cost = undefined,
++    ncosts: usize = 0,
++    shared: [36]lanes.config.Cost = undefined,
+     nshared: usize = 0,
+-    draft_ms: f64 = 6.0,
++    draft_ms: f64 = 8.0,
+ 
+     fn of(p: *anyopaque) *Lanes {
+         return @ptrCast(@alignCast(p));
+@@ -108,6 +110,7 @@ pub const Lanes = struct {
+                 .verify = verifyFn,
+                 .keep = keepFn,
+                 .draft = draftFn,
++                .probabilities = probabilitiesFn,
+                 .release = releaseFn,
+                 .reports_fill = true,
+             },
+@@ -116,6 +119,7 @@ pub const Lanes = struct {
+ 
+     pub fn facts(l: *const Lanes) lanes.Model {
+         const drafting = l.e.dr != null;
++        const has_conf = if (l.e.dr) |dr| dr.has_conf else false;
+         return .{
+             .root_copies = true,
+             .context_copies = true,
+@@ -123,13 +127,17 @@ pub const Lanes = struct {
+             .exact_width = max_window,
+             .gpu_tokens = false,
+             .mtp = drafting,
++            .fixed_draft_block = drafting,
++            .plain_guard = drafting,
++            .plain_streams = if (drafting) 4 else 0,
++            .draft_probabilities = drafting and has_conf,
+             .draft_kv = if (l.e.dr) |dr| .{ .bytes = dr.kv_bytes, .dtype = .bf16, .scope = .rank } else null,
+             .speculate = drafting,
+             .speculate_early = false,
+             .draft_prior = if (drafting) &draft_prior else &.{},
+             .drafts = if (drafting) dspark.DRAFTS else 0,
+-            .window_costs = &l.costs,
+-            .mtp_step_ms = if (drafting) l.draft_ms else 0,
++            .window_costs = l.costs[0..l.ncosts],
++            .mtp_step_ms = if (drafting) l.draft_ms / @as(f64, @floatFromInt(dspark.DRAFTS)) else 0,
+             .hidden_rows = true,
+             .batch_rows = fwd.MAX_DECODE_ROWS,
+             .max_streams = @intCast(l.e.model.slots),
+@@ -139,22 +147,131 @@ pub const Lanes = struct {
+         };
+     }
+ 
+-    fn initCosts(l: *Lanes) void {
+-        // Dense weights (5.47 GB) are shared across rows; expert reads scale sub-linearly with rows.
++    fn initFallbackCosts(l: *Lanes) void {
++        l.ncosts = max_window;
+         for (0..max_window) |i| {
+             const w: u32 = @intCast(i + 1);
+-            l.costs[i] = .{ .width = w, .ms = 55.0 + 16.0 * @as(f64, @floatFromInt(i)) };
++            l.costs[i] = .{ .width = w, .ms = 55.0 + 13.0 * @as(f64, @floatFromInt(i)) };
+         }
+-        l.draft_ms = 6.0;
++        l.draft_ms = 8.0;
+         l.nshared = 0;
+         const max_s = @min(l.e.model.slots * dspark.BLOCK, fwd.MAX_DECODE_ROWS);
+         var w: usize = 2;
+         while (w <= max_s and l.nshared < l.shared.len) : (w += 1) {
+-            l.shared[l.nshared] = .{ .width = @intCast(w), .ms = 55.0 + 16.0 * @as(f64, @floatFromInt(w - 1)) };
++            l.shared[l.nshared] = .{ .width = @intCast(w), .ms = 55.0 + 13.0 * @as(f64, @floatFromInt(w - 1)) };
+             l.nshared += 1;
+         }
+     }
+ 
++    fn timeForward(l: *Lanes, io: std.Io, rows: []fwd.Row, warm: usize, reps: usize, rng: *std.Random.DefaultPrng, V: usize) !f64 {
++        const fill = struct {
++            fn f(rs: []fwd.Row, r: *std.Random.DefaultPrng, v: usize) void {
++                for (rs) |*x| x.token = @intCast(1000 + r.random().uintLessThan(usize, v - 2000));
++            }
++        }.f;
++        for (0..warm) |_| {
++            fill(rows, rng, V);
++            try l.e.forwardGreedy(rows);
++        }
++        var ms: [16]f64 = undefined;
++        const n = @min(reps, ms.len);
++        for (0..n) |i| {
++            fill(rows, rng, V);
++            const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++            try l.e.forwardGreedy(rows);
++            ms[i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++        }
++        std.mem.sort(f64, ms[0..n], {}, std.sort.asc(f64));
++        return ms[n / 2];
++    }
++
++    /// Real startup cost calibration on rank 0 (replayed on ranks 1..3 via Engine.follow):
++    /// measures graphed forward costs for widths 1..9 (+12,16), multi-stream shared widths, and draft_ms,
++    /// while warming up hot decode, sampled, and long-context dspark graphs!
++    pub fn measure(l: *Lanes, io: std.Io) !void {
++        const e = l.e;
++        const V = e.w.cfg.vocab_size;
++        var rng = std.Random.DefaultPrng.init(0x4552474F);
++        var rows: [fwd.MAX_DECODE_ROWS]fwd.Row = undefined;
++
++        {
++            var seed_toks: [64]i64 = undefined;
++            for (&seed_toks) |*t| t.* = @intCast(1000 + rng.random().uintLessThan(usize, V - 2000));
++            try e.promptChunk(0, 0, &seed_toks, .none, null, 63);
++        }
++
++        const win_widths = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 };
++        l.ncosts = 0;
++        var prev_ms: f64 = 0.0;
++        for (win_widths) |w| {
++            if (w > max_window or w > fwd.MAX_DECODE_ROWS) continue;
++            for (0..w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 0 };
++            const reps: usize = if (w <= dspark.BLOCK) 5 else 3;
++            const measured = try l.timeForward(io, rows[0..w], 2, reps, &rng, V);
++            const ms = @max(prev_ms, measured);
++            prev_ms = ms;
++            l.costs[l.ncosts] = .{ .width = @intCast(w), .ms = ms };
++            l.ncosts += 1;
++        }
++
++        // Warm sampled (logits_bf16) decode graphs for all 1..BLOCK widths so first sampled request has zero capture stall
++        {
++            var rules: [dspark.BLOCK]cuda.sample.Rule = @splat(greedy_rule);
++            var metas: [dspark.BLOCK]i32 = undefined;
++            for (0..dspark.BLOCK) |j| metas[j] = @intCast(64 + j);
++            for (1..dspark.BLOCK + 1) |w| {
++                for (0..w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 1000 };
++                try e.forwardSample(rows[0..w], rules[0..w], metas[0..w]);
++            }
++        }
++
++        if (e.dr != null) {
++            var out_tok: [dspark.DRAFTS]i32 = undefined;
++            var out_conf: [dspark.DRAFTS]f32 = undefined;
++            for (0..2) |_| try e.draft(&.{1000}, &.{64}, &.{0}, &out_tok, &out_conf);
++            var dms: [7]f64 = undefined;
++            for (&dms, 0..) |*m, i| {
++                const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++                try e.draft(&.{@intCast(1000 + 7919 * i)}, &.{64}, &.{0}, &out_tok, &out_conf);
++                m.* = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++            }
++            std.mem.sort(f64, &dms, {}, std.sort.asc(f64));
++            l.draft_ms = dms[dms.len / 2];
++            // Also warm dspark medium (nch=8) & long-context (nch=24) TC attention graphs
++            try e.draft(&.{1000}, &.{1024}, &.{0}, &out_tok, &out_conf);
++            try e.draft(&.{1000}, &.{5000}, &.{0}, &out_tok, &out_conf);
++        } else {
++            l.draft_ms = 0.0;
++        }
++
++        l.nshared = 0;
++        const S = e.model.slots;
++        const shared_widths = [_]usize{ 12, 16, 24, 32, 36 };
++        var prev_sh: f64 = if (l.ncosts > 0) l.costs[l.ncosts - 1].ms else 0.0;
++        for (shared_widths) |n| {
++            if (n > fwd.MAX_DECODE_ROWS or l.nshared >= l.shared.len) continue;
++            for (0..n) |j| rows[j] = .{ .slot = @intCast(j % S), .pos = @intCast(64 + j / S), .token = 0 };
++            const measured = try l.timeForward(io, rows[0..n], 2, 3, &rng, V);
++            const ms = @max(prev_sh * 0.95, measured);
++            prev_sh = ms;
++            l.shared[l.nshared] = .{ .width = @intCast(n), .ms = ms };
++            l.nshared += 1;
++        }
++
++        std.log.info("ergo costs (measured, distinct tokens): w1={d:.2} w2={d:.2} w3={d:.2} w4={d:.2} w5={d:.2} w6={d:.2} w7={d:.2} w8={d:.2} w9={d:.2} ms, draft={d:.2} ms", .{
++            l.costs[0].ms,
++            l.costs[1].ms,
++            l.costs[2].ms,
++            l.costs[3].ms,
++            l.costs[4].ms,
++            l.costs[5].ms,
++            l.costs[6].ms,
++            l.costs[7].ms,
++            l.costs[8].ms,
++            l.draft_ms,
++        });
++    }
++
+     fn take(l: *Lanes, token: u32) u64 {
+         const h = l.next;
+         l.drawn[h % ring] = token;
+@@ -285,6 +402,20 @@ pub const Lanes = struct {
+ 
+     fn keepFn(_: *anyopaque, _: []const be.Window, _: []const []const u32) anyerror!void {}
+ 
++    fn probabilitiesFn(p: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
++        const l = of(p);
++        const dr = l.e.dr orelse return false;
++        if (!dr.has_conf) return false;
++        const lane = l.lanes.getPtr(s) orelse return false;
++        if (lane.nheld == 0 or out.len > lane.nheld) return false;
++        var reach: f64 = 1.0;
++        for (out, lane.held_conf[0..out.len]) |*o, c| {
++            reach *= std.math.clamp(@as(f64, c), 0.0, 1.0);
++            o.* = reach;
++        }
++        return true;
++    }
++
+     fn draftFn(p: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const l = of(p);
+         if (l.e.dr == null) return;
+@@ -327,9 +458,13 @@ pub const Lanes = struct {
+             sl[i] = b.slot;
+         }
+         var out: [dspark.MAX_STREAMS * dspark.DRAFTS]i32 = undefined;
+-        try l.e.draft(toks[0..batch.len], pos0[0..batch.len], sl[0..batch.len], &out);
++        var out_conf: [dspark.MAX_STREAMS * dspark.DRAFTS]f32 = undefined;
++        try l.e.draft(toks[0..batch.len], pos0[0..batch.len], sl[0..batch.len], &out, &out_conf);
+         for (batch, 0..) |b, i| {
+-            for (0..b.depth) |j| b.lane.held[j] = @intCast(out[i * dspark.DRAFTS + j]);
++            for (0..b.depth) |j| {
++                b.lane.held[j] = @intCast(out[i * dspark.DRAFTS + j]);
++                b.lane.held_conf[j] = out_conf[i * dspark.DRAFTS + j];
++            }
+             b.lane.nheld = b.depth;
+         }
+     }
+@@ -406,7 +541,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         },
+         .session = session,
+     };
+-    own.l.initCosts();
++    if (tc.rank == 0) {
++        try own.l.measure(io);
++    } else {
++        own.l.initFallbackCosts();
++    }
+ 
+     return .{
+         .backend = own.l.backend(),

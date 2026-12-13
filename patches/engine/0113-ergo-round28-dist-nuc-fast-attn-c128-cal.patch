@@ -1,0 +1,1031 @@
+diff --git a/zig/kernels/cuda/sample_slices.cuh b/zig/kernels/cuda/sample_slices.cuh
+index 057c302c..92f2339e 100644
+--- a/zig/kernels/cuda/sample_slices.cuh
++++ b/zig/kernels/cuda/sample_slices.cuh
+@@ -1060,8 +1060,571 @@ __device__ __forceinline__ void dist_pure_t_row(
+         out_cand[row] = DistRaceCand{ws, wk, wi, 0u};
+     }
+ }
++
++// ============================================================================
++// R28: Exact 1-Pass Certified Distributed Nucleus Sampling + Sparse Fallback
++// ============================================================================
++// 0 B stack, 0 spills, 64 B/row: exact online softmax + untruncated Gumbel-max
++// + 8-bin 2.0-unit even-integer-aligned histogram. If the untruncated Gumbel-max
++// winner is certified inside the exact nucleus & min_p set (tail_mass > 1 - top_p + eps),
++// argmax_{i in N} (v_i + g_i) == argmax_{i in V} (v_i + g_i) identically!
++// Uncertified rows write 0xFFFFFFFF sentinel and trigger compact sparse-row fallback.
++struct alignas(16) DistNucFast {
++    float score;        // untruncated Gumbel-max score
++    unsigned k;         // tie-break key
++    unsigned id;        // global token id
++    float v;            // scaled logit of winner
++    float lm_anchor;    // even-integer anchor >= local_max (2.0f * ceilf(0.5f * lm))
++    float local_max;    // exact local_max
++    float local_sum;    // exact sum exp(v - lm_anchor) over v >= lm - NEVER
++    unsigned pad;
++    float h[8];         // exact sum exp(v - lm_anchor) in bin b = clamp(floor((lm_anchor - v) * 0.5f), 0, 7)
++};
++static_assert(sizeof(DistNucFast) == 64, "DistNucFast must be 64 bytes");
++
++__device__ __forceinline__ unsigned kth_set_bit(unsigned long long mask, unsigned k) {
++    for (unsigned i = 0u; i < k; ++i) mask &= (mask - 1ull);
++    return static_cast<unsigned>(__ffsll(static_cast<long long>(mask)) - 1);
++}
++
++__device__ __forceinline__ void dist_nuc_fast_row(
++    const __nv_bfloat16* L, unsigned local_v, unsigned vocab_base,
++    const Rule* rule, const int* meta, DistNucFast* out_f) {
++    __shared__ Shared s;
++    __shared__ float s_lm[NSG];
++    __shared__ float s_z[NSG];
++    __shared__ float s_bv[NSG];
++    __shared__ float s_h[8];
++
++    const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, sg = t >> 5;
++    const Rule rl = rule[row];
++    const unsigned position = static_cast<unsigned>(meta[row] + 1);
++    const __nv_bfloat16* Lp = L + static_cast<size_t>(row) * local_v;
++    const unsigned long long sph = seed_pos_hash(rl.seed, position);
++
++    if (t < 8u) s_h[t] = 0.0f;
++    __syncthreads();
++
++    float lm = -INFINITY;
++    float anc = -INFINITY;
++    float ls = 0.0f;
++    float bs = -INFINITY;
++    float bv = -INFINITY;
++    unsigned bk = 0u, bi = 0xFFFFFFFFu;
++    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f, h4 = 0.0f, h5 = 0.0f, h6 = 0.0f, h7 = 0.0f;
++
++    auto add_bin = [&](float d, float ex) {
++        if (d < 2.0f) h0 += ex;
++        else if (d < 4.0f) h1 += ex;
++        else if (d < 6.0f) h2 += ex;
++        else if (d < 8.0f) h3 += ex;
++        else if (d < 10.0f) h4 += ex;
++        else if (d < 12.0f) h5 += ex;
++        else if (d < 14.0f) h6 += ex;
++        else h7 += ex;
++    };
++
++    auto shift_anc = [&](float new_anc) {
++        if (ls > 0.0f) {
++            const float diff = new_anc - anc;
++            if (diff < 80.0f) {
++                const int sh = static_cast<int>(0.5f * diff + 0.5f);
++                const float sc = expf(-diff);
++                ls *= sc;
++                float nh0 = 0.0f, nh1 = 0.0f, nh2 = 0.0f, nh3 = 0.0f, nh4 = 0.0f, nh5 = 0.0f, nh6 = 0.0f, nh7 = 0.0f;
++                auto mov = [&](float val, int dst) {
++                    const float sv = val * sc;
++                    if (dst == 0) nh0 += sv;
++                    else if (dst == 1) nh1 += sv;
++                    else if (dst == 2) nh2 += sv;
++                    else if (dst == 3) nh3 += sv;
++                    else if (dst == 4) nh4 += sv;
++                    else if (dst == 5) nh5 += sv;
++                    else if (dst == 6) nh6 += sv;
++                    else nh7 += sv;
++                };
++                mov(h0, sh + 0); mov(h1, sh + 1); mov(h2, sh + 2); mov(h3, sh + 3);
++                mov(h4, sh + 4); mov(h5, sh + 5); mov(h6, sh + 6); mov(h7, 7);
++                h0 = nh0; h1 = nh1; h2 = nh2; h3 = nh3; h4 = nh4; h5 = nh5; h6 = nh6; h7 = nh7;
++            } else {
++                ls = 0.0f;
++                h0 = h1 = h2 = h3 = h4 = h5 = h6 = h7 = 0.0f;
++            }
++        }
++        anc = new_anc;
++    };
++
++    if ((local_v & 7u) == 0u) {
++        const uint4* L4 = reinterpret_cast<const uint4*>(Lp);
++        const unsigned n8 = local_v >> 3;
++        float wthr = -INFINITY;
++        int iter = 0;
++        for (unsigned i = t; i < n8; i += TG, ++iter) {
++            if ((iter & 1) == 1 && iter <= 7) {
++                float wm = bs;
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor_sync(FULL, wm, off));
++                wthr = fmaxf(wthr, wm);
++            }
++            const float thr = fmaxf(bs, wthr);
++            const uint4 v4 = __ldg(L4 + i);
++            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
++            const unsigned base_id = vocab_base + (i << 3);
++            float v0, v1, v2, v3, v4f, v5, v6, v7;
++            {
++                const float2 f0 = __bfloat1622float2(b2[0]); v0 = f0.x * rl.inv_t; v1 = f0.y * rl.inv_t;
++                const float2 f1 = __bfloat1622float2(b2[1]); v2 = f1.x * rl.inv_t; v3 = f1.y * rl.inv_t;
++                const float2 f2 = __bfloat1622float2(b2[2]); v4f = f2.x * rl.inv_t; v5 = f2.y * rl.inv_t;
++                const float2 f3 = __bfloat1622float2(b2[3]); v6 = f3.x * rl.inv_t; v7 = f3.y * rl.inv_t;
++            }
++            auto race1 = [&](float vx, unsigned gid) {
++                const float nx = thr - vx;
++                if (nx <= 16.64f) {
++                    const float u = race_uniform_sph(sph, gid);
++                    if (u_can_reach(u, nx)) {
++                        const unsigned k = key(vx);
++                        const float score = vx - logf(-logf(u));
++                        if (beats(score, k, gid, bs, bk, bi)) { bs = score; bk = k; bi = gid; bv = vx; }
++                    }
++                }
++            };
++            race1(v0, base_id + 0u); race1(v1, base_id + 1u);
++            race1(v2, base_id + 2u); race1(v3, base_id + 3u);
++            race1(v4f, base_id + 4u); race1(v5, base_id + 5u);
++            race1(v6, base_id + 6u); race1(v7, base_id + 7u);
++
++            const float bm = fmaxf(fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)), fmaxf(fmaxf(v4f, v5), fmaxf(v6, v7)));
++            if (bm > lm) {
++                lm = bm;
++                const float new_anc = 2.0f * ceilf(0.5f * bm);
++                if (new_anc > anc) shift_anc(new_anc);
++            }
++            const float lo = lm - NEVER;
++            auto acc1 = [&](float vx) {
++                if (vx >= lo) {
++                    const float d = anc - vx;
++                    const float ex = expf(-d);
++                    ls += ex;
++                    add_bin(d, ex);
++                }
++            };
++            acc1(v0); acc1(v1); acc1(v2); acc1(v3);
++            acc1(v4f); acc1(v5); acc1(v6); acc1(v7);
++        }
++    } else {
++        const Row r{Lp, local_v, rl.inv_t, t, lane, sg, 0u, 0u, 0u};
++        for (unsigned i = t; i < local_v; i += TG) {
++            const float v = r.v(i);
++            const float need = bs - v;
++            if (need <= 16.64f) {
++                const unsigned gid = vocab_base + i;
++                const float u = race_uniform_sph(sph, gid);
++                if (u_can_reach(u, need)) {
++                    const unsigned k = key(v);
++                    const float score = v - logf(-logf(u));
++                    if (beats(score, k, gid, bs, bk, bi)) { bs = score; bk = k; bi = gid; bv = v; }
++                }
++            }
++            if (v > lm) {
++                lm = v;
++                const float new_anc = 2.0f * ceilf(0.5f * v);
++                if (new_anc > anc) shift_anc(new_anc);
++            }
++            if (v >= lm - NEVER) {
++                const float d = anc - v;
++                const float ex = expf(-d);
++                ls += ex;
++                add_bin(d, ex);
++            }
++        }
++    }
++
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float os = __shfl_xor_sync(FULL, bs, off);
++        const float ov = __shfl_xor_sync(FULL, bv, off);
++        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
++        if (beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; bv = ov; }
++    }
++    const float w_lm = warp_max(lm);
++    if (lane == 0u) {
++        s.fsh[sg] = bs; s.ush[sg] = bk; s.ush2[sg] = bi; s_bv[sg] = bv;
++        s_lm[sg] = w_lm;
++    }
++    __syncthreads();
++    float blk_lm = -INFINITY;
++    for (unsigned g = 0u; g < NSG; ++g) blk_lm = fmaxf(blk_lm, s_lm[g]);
++    const float blk_anc = (blk_lm > -INFINITY) ? (2.0f * ceilf(0.5f * blk_lm)) : -INFINITY;
++
++    float my_ls = 0.0f;
++    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
++    if (ls > 0.0f && blk_anc > -INFINITY) {
++        const float diff = blk_anc - anc;
++        if (diff < 80.0f) {
++            const float sc = expf(-diff);
++            my_ls = ls * sc;
++            const int sh = static_cast<int>(0.5f * diff + 0.5f);
++            auto mov = [&](float val, int dst) {
++                const float sv = val * sc;
++                if (dst == 0) a0 += sv;
++                else if (dst == 1) a1 += sv;
++                else if (dst == 2) a2 += sv;
++                else if (dst == 3) a3 += sv;
++                else if (dst == 4) a4 += sv;
++                else if (dst == 5) a5 += sv;
++                else if (dst == 6) a6 += sv;
++                else a7 += sv;
++            };
++            mov(h0, sh + 0); mov(h1, sh + 1); mov(h2, sh + 2); mov(h3, sh + 3);
++            mov(h4, sh + 4); mov(h5, sh + 5); mov(h6, sh + 6); mov(h7, 7);
++        }
++    }
++    auto red_bin = [&](float wb, int idx) {
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) wb += __shfl_xor_sync(FULL, wb, off);
++        if (lane == 0u && wb > 0.0f) atomicAdd(&s_h[idx], wb);
++    };
++    red_bin(a0, 0); red_bin(a1, 1); red_bin(a2, 2); red_bin(a3, 3);
++    red_bin(a4, 4); red_bin(a5, 5); red_bin(a6, 6); red_bin(a7, 7);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) my_ls += __shfl_xor_sync(FULL, my_ls, off);
++    if (lane == 0u) s_z[sg] = my_ls;
++    __syncthreads();
++
++    if (t == 0u) {
++        float ws = -INFINITY, wv = -INFINITY;
++        unsigned wk = 0u, wi = 0xFFFFFFFFu;
++        float gz = 0.0f;
++        for (unsigned g = 0u; g < NSG; ++g) {
++            if (beats(s.fsh[g], s.ush[g], s.ush2[g], ws, wk, wi)) {
++                ws = s.fsh[g]; wk = s.ush[g]; wi = s.ush2[g]; wv = s_bv[g];
++            }
++            gz += s_z[g];
++        }
++        DistNucFast res;
++        res.score = ws; res.k = wk; res.id = wi; res.v = wv;
++        res.lm_anchor = blk_anc; res.local_max = blk_lm; res.local_sum = gz; res.pad = 0u;
++#pragma unroll
++        for (int b = 0; b < 8; ++b) res.h[b] = s_h[b];
++        out_f[row] = res;
++    }
++}
++
++__device__ __forceinline__ void dist_nuc_sparse_hist_row(
++    const __nv_bfloat16* L, unsigned local_v, const DistNucFast* all_fast,
++    unsigned total_rows, unsigned world, unsigned long long fb_mask,
++    const Rule* rule, const float* prev_hist, float* out_hist, int pass_idx) {
++    __shared__ unsigned sh_bin[4][256];
++    __shared__ float sh_meta[5];
++    const unsigned slot = blockIdx.x, t = threadIdx.x;
++    const unsigned row = kth_set_bit(fb_mask, slot);
++    const unsigned rep = t >> 8;
++    sh_bin[rep][t & 255u] = 0u;
++    if (t == 0u) {
++        const Rule rl = rule[row];
++        float gm = -INFINITY;
++        for (unsigned rk = 0u; rk < world; ++rk) gm = fmaxf(gm, all_fast[rk * total_rows + row].local_max);
++        float gz = 0.0f;
++        for (unsigned rk = 0u; rk < world; ++rk) {
++            const DistNucFast f = all_fast[rk * total_rows + row];
++            if (f.local_max > -INFINITY && f.local_sum > 0.0f) {
++                const float d = f.lm_anchor - gm;
++                if (d > -80.0f) gz += f.local_sum * expf(d);
++            }
++        }
++        const float lo = fmaxf(gm + rl.min_log, gm - NEVER);
++        const float span = fmaxf(gm - lo, 1e-6f);
++        float d_lo = 0.0f, d_span = span;
++        if (pass_idx == 1) {
++            const float* ph = prev_hist + static_cast<size_t>(slot) * 256u;
++            float cum = 0.0f;
++            int bstar = 255;
++            for (int b = 0; b < 256; ++b) {
++                if (cum + ph[b] >= rl.top_p) { bstar = b; break; }
++                cum += ph[b];
++            }
++            const float step0 = span * (1.0f / 256.0f);
++            d_lo = bstar * step0;
++            d_span = step0;
++        }
++        sh_meta[0] = gm;
++        sh_meta[1] = gz;
++        sh_meta[2] = d_lo;
++        sh_meta[3] = 256.0f / fmaxf(d_span, 1e-9f);
++        sh_meta[4] = (gz > 0.0f) ? 1.0f : 0.0f;
++    }
++    __syncthreads();
++    if (sh_meta[4] > 0.5f) {
++        const Rule rl = rule[row];
++        const float gm = sh_meta[0], inv_gz = 1.0f / sh_meta[1], d_lo = sh_meta[2], inv_step = sh_meta[3];
++        const float lo = fmaxf(gm + rl.min_log, gm - NEVER);
++        const __nv_bfloat16* Lp = L + static_cast<size_t>(row) * local_v;
++        if ((local_v & 7u) == 0u) {
++            const uint4* L4 = reinterpret_cast<const uint4*>(Lp);
++            const unsigned n8 = local_v >> 3;
++            for (unsigned i = t; i < n8; i += TG) {
++                const uint4 v4 = __ldg(L4 + i);
++                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float2 f = __bfloat1622float2(b2[j]);
++                    const float vx = f.x * rl.inv_t;
++                    if (vx >= lo) {
++                        const float dx = gm - vx;
++                        if (dx >= d_lo) {
++                            const int bx = static_cast<int>((dx - d_lo) * inv_step);
++                            if (bx >= 0 && bx < 256) atomicAdd(&sh_bin[rep][bx], __float2uint_rn(expf(-dx) * inv_gz * 2147483648.0f));
++                        }
++                    }
++                    const float vy = f.y * rl.inv_t;
++                    if (vy >= lo) {
++                        const float dy = gm - vy;
++                        if (dy >= d_lo) {
++                            const int by = static_cast<int>((dy - d_lo) * inv_step);
++                            if (by >= 0 && by < 256) atomicAdd(&sh_bin[rep][by], __float2uint_rn(expf(-dy) * inv_gz * 2147483648.0f));
++                        }
++                    }
++                }
++            }
++        } else {
++            const Row r{Lp, local_v, rl.inv_t, t, t & 31u, t >> 5, 0u, 0u, 0u};
++            for (unsigned i = t; i < local_v; i += TG) {
++                const float v = r.v(i);
++                if (!(v >= lo)) continue;
++                const float d = gm - v;
++                if (d < d_lo) continue;
++                const int b = static_cast<int>((d - d_lo) * inv_step);
++                if (b >= 0 && b < 256) atomicAdd(&sh_bin[rep][b], __float2uint_rn(expf(-d) * inv_gz * 2147483648.0f));
++            }
++        }
++    }
++    __syncthreads();
++    if (t < 256u) {
++        const uint64_t tot = static_cast<uint64_t>(sh_bin[0][t]) + static_cast<uint64_t>(sh_bin[1][t]) +
++                             static_cast<uint64_t>(sh_bin[2][t]) + static_cast<uint64_t>(sh_bin[3][t]);
++        out_hist[static_cast<size_t>(slot) * 256u + t] = static_cast<float>(tot) * (1.0f / 2147483648.0f);
++    }
++}
++
++__device__ __forceinline__ void dist_nuc_sparse_race_row(
++    const __nv_bfloat16* L, unsigned local_v, unsigned vocab_base,
++    const DistNucFast* all_fast, unsigned total_rows, unsigned world, unsigned long long fb_mask,
++    const Rule* rule, const int* meta, const float* hist0, const float* hist1, DistRaceCand* out_cand) {
++    __shared__ Shared s;
++    __shared__ float sh_cut;
++    const unsigned slot = blockIdx.x, t = threadIdx.x, lane = t & 31u, sg = t >> 5;
++    const unsigned row = kth_set_bit(fb_mask, slot);
++    const Rule rl = rule[row];
++    const unsigned position = static_cast<unsigned>(meta[row] + 1);
++    if (t == 0u) {
++        float gm = -INFINITY;
++        for (unsigned rk = 0u; rk < world; ++rk) gm = fmaxf(gm, all_fast[rk * total_rows + row].local_max);
++        const float lo = fmaxf(gm + rl.min_log, gm - NEVER);
++        float v_cut = lo;
++        if (rl.top_p > 0.0f && rl.top_p < 1.0f) {
++            const float span = fmaxf(gm - lo, 1e-6f);
++            const float* h0 = hist0 + static_cast<size_t>(slot) * 256u;
++            const float* h1 = hist1 + static_cast<size_t>(slot) * 256u;
++            float cum = 0.0f;
++            int b0 = 255;
++            for (int b = 0; b < 256; ++b) {
++                if (cum + h0[b] >= rl.top_p) { b0 = b; break; }
++                cum += h0[b];
++            }
++            int b1 = 255;
++            for (int b = 0; b < 256; ++b) {
++                if (cum + h1[b] >= rl.top_p) { b1 = b; break; }
++                cum += h1[b];
++            }
++            const float step0 = span * (1.0f / 256.0f);
++            const float d_cut = b0 * step0 + (b1 + 1) * (step0 * (1.0f / 256.0f));
++            v_cut = fmaxf(lo, gm - d_cut);
++        }
++        sh_cut = v_cut;
++    }
++    __syncthreads();
++    const float v_cut = sh_cut;
++    const __nv_bfloat16* Lp = L + static_cast<size_t>(row) * local_v;
++    const unsigned long long sph = seed_pos_hash(rl.seed, position);
++    float bs = -INFINITY;
++    unsigned bk = 0u, bi = 0xFFFFFFFFu;
++    if ((local_v & 7u) == 0u) {
++        const uint4* L4 = reinterpret_cast<const uint4*>(Lp);
++        const unsigned n8 = local_v >> 3;
++        for (unsigned i = t; i < n8; i += TG) {
++            const uint4 v4 = __ldg(L4 + i);
++            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
++            const unsigned base_id = vocab_base + (i << 3);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float2 f = __bfloat1622float2(b2[j]);
++                const float vx = f.x * rl.inv_t;
++                if (vx >= v_cut) {
++                    const float need = bs - vx;
++                    if (need <= 16.64f) {
++                        const unsigned gid = base_id + static_cast<unsigned>(2 * j);
++                        const float u = race_uniform_sph(sph, gid);
++                        if (u_can_reach(u, need)) {
++                            const unsigned k = key(vx);
++                            const float score = vx - logf(-logf(u));
++                            if (beats(score, k, gid, bs, bk, bi)) { bs = score; bk = k; bi = gid; }
++                        }
++                    }
++                }
++                const float vy = f.y * rl.inv_t;
++                if (vy >= v_cut) {
++                    const float need = bs - vy;
++                    if (need <= 16.64f) {
++                        const unsigned gid = base_id + static_cast<unsigned>(2 * j + 1);
++                        const float u = race_uniform_sph(sph, gid);
++                        if (u_can_reach(u, need)) {
++                            const unsigned k = key(vy);
++                            const float score = vy - logf(-logf(u));
++                            if (beats(score, k, gid, bs, bk, bi)) { bs = score; bk = k; bi = gid; }
++                        }
++                    }
++                }
++            }
++        }
++    } else {
++        const Row r{Lp, local_v, rl.inv_t, t, lane, sg, 0u, 0u, 0u};
++        for (unsigned i = t; i < local_v; i += TG) {
++            const float v = r.v(i);
++            if (!(v >= v_cut)) continue;
++            const float need = bs - v;
++            if (need > 16.64f) continue;
++            const unsigned gid = vocab_base + i;
++            const float u = race_uniform_sph(sph, gid);
++            if (!u_can_reach(u, need)) continue;
++            const unsigned k = key(v);
++            const float score = v - logf(-logf(u));
++            if (beats(score, k, gid, bs, bk, bi)) { bs = score; bk = k; bi = gid; }
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float os = __shfl_xor_sync(FULL, bs, off);
++        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
++        if (beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
++    }
++    if (lane == 0u) { s.fsh[sg] = bs; s.ush[sg] = bk; s.ush2[sg] = bi; }
++    __syncthreads();
++    if (t == 0u) {
++        float ws = -INFINITY;
++        unsigned wk = 0u, wi = 0xFFFFFFFFu;
++        for (unsigned g = 0u; g < NSG; ++g) {
++            if (beats(s.fsh[g], s.ush[g], s.ush2[g], ws, wk, wi)) {
++                ws = s.fsh[g]; wk = s.ush[g]; wi = s.ush2[g];
++            }
++        }
++        out_cand[slot] = DistRaceCand{ws, wk, wi, 0u};
++    }
++}
+ }  // namespace tf_sample
+ 
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_dist_nuc_fast(
++    const __nv_bfloat16* L, unsigned local_v, unsigned vocab_base,
++    const tf_sample::Rule* rule, const int* meta, void* out_fast) {
++    tf_sample::dist_nuc_fast_row(L, local_v, vocab_base, rule, meta, reinterpret_cast<tf_sample::DistNucFast*>(out_fast));
++}
++
++extern "C" __global__ void __launch_bounds__(32) tf_draw_dist_nuc_fast_merge(
++    const void* all_fast_v, unsigned rows, unsigned world, const tf_sample::Rule* rule, unsigned* TOK) {
++    const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
++    if (row >= rows) return;
++    const tf_sample::DistNucFast* all_f = reinterpret_cast<const tf_sample::DistNucFast*>(all_fast_v);
++    const tf_sample::Rule rl = rule[row];
++    float ws = -INFINITY, wv = -INFINITY, gm = -INFINITY;
++    unsigned wk = 0u, wi = 0xFFFFFFFFu;
++    for (unsigned rk = 0u; rk < world; ++rk) {
++        const tf_sample::DistNucFast f = all_f[rk * rows + row];
++        gm = fmaxf(gm, f.local_max);
++        if (f.id != 0xFFFFFFFFu && tf_sample::beats(f.score, f.k, f.id, ws, wk, wi)) {
++            ws = f.score; wk = f.k; wi = f.id; wv = f.v;
++        }
++    }
++    if (wi == 0xFFFFFFFFu || !(gm > -INFINITY)) { TOK[row] = 0u; return; }
++    const float lo = fmaxf(gm + rl.min_log, gm - tf_sample::NEVER);
++    if (!(wv >= lo)) { TOK[row] = 0xFFFFFFFFu; return; }
++    if (!(rl.top_p > 0.0f && rl.top_p < 1.0f)) { TOK[row] = wi; return; }
++
++    const float g_anc = 2.0f * ceilf(0.5f * gm);
++    float gz = 0.0f;
++    float H0 = 0.0f, H1 = 0.0f, H2 = 0.0f, H3 = 0.0f, H4 = 0.0f, H5 = 0.0f, H6 = 0.0f, H7 = 0.0f;
++    for (unsigned rk = 0u; rk < world; ++rk) {
++        const tf_sample::DistNucFast f = all_f[rk * rows + row];
++        if (f.local_max > -INFINITY && f.local_sum > 0.0f) {
++            const float diff = g_anc - f.lm_anchor;
++            if (diff < 80.0f) {
++                const float sc = expf(-diff);
++                gz += f.local_sum * sc;
++                const int sh = static_cast<int>(0.5f * diff + 0.5f);
++                auto mov = [&](float val, int dst) {
++                    const float sv = val * sc;
++                    if (dst == 0) H0 += sv;
++                    else if (dst == 1) H1 += sv;
++                    else if (dst == 2) H2 += sv;
++                    else if (dst == 3) H3 += sv;
++                    else if (dst == 4) H4 += sv;
++                    else if (dst == 5) H5 += sv;
++                    else if (dst == 6) H6 += sv;
++                    else H7 += sv;
++                };
++                mov(f.h[0], sh + 0); mov(f.h[1], sh + 1); mov(f.h[2], sh + 2); mov(f.h[3], sh + 3);
++                mov(f.h[4], sh + 4); mov(f.h[5], sh + 5); mov(f.h[6], sh + 6); mov(f.h[7], 7);
++            }
++        }
++    }
++    if (!(gz > 0.0f)) { TOK[row] = 0xFFFFFFFFu; return; }
++    const int bstar = static_cast<int>(floorf(0.5f * (g_anc - wv)));
++    float tail = expf(wv - g_anc);
++    if (bstar < 1) tail += H1;
++    if (bstar < 2) tail += H2;
++    if (bstar < 3) tail += H3;
++    if (bstar < 4) tail += H4;
++    if (bstar < 5) tail += H5;
++    if (bstar < 6) tail += H6;
++    if (bstar < 7) tail += H7;
++    if (tail > gz * ((1.0f - rl.top_p) + 1e-4f)) {
++        TOK[row] = wi;
++    } else {
++        TOK[row] = 0xFFFFFFFFu;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_dist_nuc_sparse_hist(
++    const __nv_bfloat16* L, unsigned local_v, const void* all_fast, unsigned total_rows, unsigned world,
++    unsigned long long fb_mask, const tf_sample::Rule* rule, const float* prev_hist, float* out_hist, int pass_idx) {
++    tf_sample::dist_nuc_sparse_hist_row(L, local_v, reinterpret_cast<const tf_sample::DistNucFast*>(all_fast),
++                                        total_rows, world, fb_mask, rule, prev_hist, out_hist, pass_idx);
++}
++
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_dist_nuc_sparse_race(
++    const __nv_bfloat16* L, unsigned local_v, unsigned vocab_base, const void* all_fast, unsigned total_rows,
++    unsigned world, unsigned long long fb_mask, const tf_sample::Rule* rule, const int* meta,
++    const float* hist0, const float* hist1, void* out_cand) {
++    tf_sample::dist_nuc_sparse_race_row(L, local_v, vocab_base, reinterpret_cast<const tf_sample::DistNucFast*>(all_fast),
++                                        total_rows, world, fb_mask, rule, meta, hist0, hist1,
++                                        reinterpret_cast<tf_sample::DistRaceCand*>(out_cand));
++}
++
++extern "C" __global__ void __launch_bounds__(32) tf_draw_dist_nuc_sparse_merge(
++    const void* all_cands, unsigned k, unsigned world, unsigned long long fb_mask, unsigned* TOK) {
++    const unsigned slot = blockIdx.x * blockDim.x + threadIdx.x;
++    if (slot >= k) return;
++    const unsigned row = tf_sample::kth_set_bit(fb_mask, slot);
++    const tf_sample::DistRaceCand* cands = reinterpret_cast<const tf_sample::DistRaceCand*>(all_cands);
++    float bs = -INFINITY;
++    unsigned bk = 0u, bi = 0xFFFFFFFFu;
++    for (unsigned rk = 0u; rk < world; ++rk) {
++        const tf_sample::DistRaceCand c = cands[rk * k + slot];
++        if (c.id != 0xFFFFFFFFu && tf_sample::beats(c.score, c.k, c.id, bs, bk, bi)) {
++            bs = c.score; bk = c.k; bi = c.id;
++        }
++    }
++    TOK[row] = (bi == 0xFFFFFFFFu) ? 0u : bi;
++}
++
+ extern "C" __global__ void __launch_bounds__(1024) tf_draw_dist_pure_t(
+     const __nv_bfloat16* L, unsigned local_v, unsigned vocab_base,
+     const tf_sample::Rule* rule, const int* meta, void* out_cand) {
+diff --git a/zig/src/cuda/sample.zig b/zig/src/cuda/sample.zig
+index 3d497d16..7d644054 100644
+--- a/zig/src/cuda/sample.zig
++++ b/zig/src/cuda/sample.zig
+@@ -81,6 +81,8 @@ pub const Draws = struct {
+     dist_fb: ?[3]Function = null,
+     /// tf_draw_dist_nuc_{mz,hist,race,merge}: 100% in-graph distributed nucleus sampling for top_k==0, 0<top_p<1 (0 fallbacks!).
+     dist_nuc: ?[4]Function = null,
++    /// tf_draw_dist_nuc_{fast,fast_merge,sparse_hist,sparse_race,sparse_merge}: R28 1-pass certified nucleus + sparse fallback!
++    dist_nuc_fast: ?[5]Function = null,
+     /// tf_draw_dist_pure_t: single-pass vectorized pure-T Gumbel-max race (16 B/row RoCE gather + dist_nuc[3] merge!).
+     dist_pure_t: ?Function = null,
+     /// tf_draw_dist_rej_{p1,nuc_p1,res}: R23 lossless distributed speculative rejection sampling (0 fallbacks!).
+@@ -99,7 +101,13 @@ pub const Draws = struct {
+     pub const topk_slice = 4096;
+ 
+     pub fn resolve(mod: Module) !Draws {
+-        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .slices_sharded = shardedSlicesOf(mod), .dist_sharded = distShardedOf(mod), .dist_fb = distFbOf(mod), .dist_nuc = distNucOf(mod), .dist_pure_t = mod.function("tf_draw_dist_pure_t") catch null, .dist_rej = distRejOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null };
++        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .slices_sharded = shardedSlicesOf(mod), .dist_sharded = distShardedOf(mod), .dist_fb = distFbOf(mod), .dist_nuc = distNucOf(mod), .dist_nuc_fast = distNucFastOf(mod), .dist_pure_t = mod.function("tf_draw_dist_pure_t") catch null, .dist_rej = distRejOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null };
++    }
++
++    fn distNucFastOf(mod: Module) ?[5]Function {
++        var out: [5]Function = undefined;
++        for (&out, [_][:0]const u8{ "tf_draw_dist_nuc_fast", "tf_draw_dist_nuc_fast_merge", "tf_draw_dist_nuc_sparse_hist", "tf_draw_dist_nuc_sparse_race", "tf_draw_dist_nuc_sparse_merge" }) |*f, name| f.* = mod.function(name) catch return null;
++        return out;
+     }
+ 
+     fn distRejOf(mod: Module) ?[3]Function {
+@@ -315,6 +323,46 @@ pub const Draws = struct {
+         try launch_.launch(nuc[3], .{ .grid = .{ .x = @intCast((rows + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 32 } }, s, &a);
+     }
+ 
++    pub fn drawDistNucFast(d: *const Draws, s: Stream, local_logits: u64, local_vocab: usize, vocab_base: usize, rule_ptr: u64, meta: u64, out_fast: u64, rows: usize) !void {
++        if (rows == 0) return;
++        const nf = d.dist_nuc_fast orelse return error.DistSampleUnsupported;
++        var a: launch_.Args = .{};
++        inline for (.{ local_logits, @as(u32, @intCast(local_vocab)), @as(u32, @intCast(vocab_base)), rule_ptr, meta, out_fast }) |v| a.add(v);
++        try launch_.launch(nf[0], .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
++    }
++
++    pub fn drawDistNucFastMerge(d: *const Draws, s: Stream, all_fast: u64, rows: usize, world: usize, rule_ptr: u64, out_tok: u64) !void {
++        if (rows == 0) return;
++        const nf = d.dist_nuc_fast orelse return error.DistSampleUnsupported;
++        var a: launch_.Args = .{};
++        inline for (.{ all_fast, @as(u32, @intCast(rows)), @as(u32, @intCast(world)), rule_ptr, out_tok }) |v| a.add(v);
++        try launch_.launch(nf[1], .{ .grid = .{ .x = @intCast((rows + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 32 } }, s, &a);
++    }
++
++    pub fn drawDistNucSparseHist(d: *const Draws, s: Stream, local_logits: u64, local_vocab: usize, all_fast: u64, total_rows: usize, world: usize, fb_mask: u64, k: usize, rule_ptr: u64, prev_hist: u64, out_hist: u64, pass_idx: i32) !void {
++        if (k == 0) return;
++        const nf = d.dist_nuc_fast orelse return error.DistSampleUnsupported;
++        var a: launch_.Args = .{};
++        inline for (.{ local_logits, @as(u32, @intCast(local_vocab)), all_fast, @as(u32, @intCast(total_rows)), @as(u32, @intCast(world)), fb_mask, rule_ptr, prev_hist, out_hist, pass_idx }) |v| a.add(v);
++        try launch_.launch(nf[2], .{ .grid = .{ .x = @intCast(k), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
++    }
++
++    pub fn drawDistNucSparseRace(d: *const Draws, s: Stream, local_logits: u64, local_vocab: usize, vocab_base: usize, all_fast: u64, total_rows: usize, world: usize, fb_mask: u64, k: usize, rule_ptr: u64, meta: u64, hist0: u64, hist1: u64, out_cand: u64) !void {
++        if (k == 0) return;
++        const nf = d.dist_nuc_fast orelse return error.DistSampleUnsupported;
++        var a: launch_.Args = .{};
++        inline for (.{ local_logits, @as(u32, @intCast(local_vocab)), @as(u32, @intCast(vocab_base)), all_fast, @as(u32, @intCast(total_rows)), @as(u32, @intCast(world)), fb_mask, rule_ptr, meta, hist0, hist1, out_cand }) |v| a.add(v);
++        try launch_.launch(nf[3], .{ .grid = .{ .x = @intCast(k), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
++    }
++
++    pub fn drawDistNucSparseMerge(d: *const Draws, s: Stream, all_cands: u64, k: usize, world: usize, fb_mask: u64, out_tok: u64) !void {
++        if (k == 0) return;
++        const nf = d.dist_nuc_fast orelse return error.DistSampleUnsupported;
++        var a: launch_.Args = .{};
++        inline for (.{ all_cands, @as(u32, @intCast(k)), @as(u32, @intCast(world)), fb_mask, out_tok }) |v| a.add(v);
++        try launch_.launch(nf[4], .{ .grid = .{ .x = @intCast((k + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 32 } }, s, &a);
++    }
++
+     pub fn drawDistRejP1(d: *const Draws, s: Stream, local_logits: u64, local_vocab: usize, vocab_base: usize, rule_ptr: u64, meta: u64, draft_idx: u64, q_meta: u64, out_p1: u64, rows: usize) !void {
+         if (rows == 0) return;
+         const rj = d.dist_rej orelse return error.DistSampleUnsupported;
+diff --git a/zig/src/families/ergo/engine.zig b/zig/src/families/ergo/engine.zig
+index 9ef7df62..6aa56f83 100644
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -46,6 +46,10 @@ pub const Engine = struct {
+     ids: [fwd.MAX_DECODE_ROWS]i32 = undefined,
+     sampled: [fwd.MAX_DECODE_ROWS]u32 = undefined,
+     words: std.ArrayList(i64) = .empty,
++    nuc_fast_rounds: u64 = 0,
++    nuc_fast_fb_rounds: u64 = 0,
++    nuc_fast_rows: u64 = 0,
++    nuc_fast_fb_rows: u64 = 0,
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, su: Setup, session: ?*tp.Session) !*Engine {
+         const e = try gpa.create(Engine);
+@@ -265,7 +269,25 @@ pub const Engine = struct {
+             try e.model.ev_vdone.record(e.s);
+             e.model.ev_vdone_valid = true;
+             try e.model.sampleDistTo(e.s, rows.len, e.sampled[0..rows.len]);
+-            if (mode == .dist_sample) {
++            if (mode == .dist_nucleus and e.model.useDistNucFast()) {
++                var fb_mask: u64 = 0;
++                var fb_cnt: u64 = 0;
++                for (e.sampled[0..rows.len], 0..) |tok, ri| {
++                    if (tok == 0xFFFF_FFFF) {
++                        fb_mask |= (@as(u64, 1) << @intCast(ri));
++                        fb_cnt += 1;
++                    }
++                }
++                e.nuc_fast_rounds += 1;
++                e.nuc_fast_rows += rows.len;
++                if (fb_mask != 0) {
++                    e.nuc_fast_fb_rounds += 1;
++                    e.nuc_fast_fb_rows += fb_cnt;
++                    try e.send(&.{ @backingInt(Op.sample_fallback), @intCast(rows.len), 2, @bitCast(fb_mask) });
++                    try e.model.sampleFallbackNucSparse(e.s, rows.len, fb_mask, e.sampled[0..rows.len]);
++                    try e.model.ev_vdone.record(e.s);
++                }
++            } else if (mode == .dist_sample) {
+                 var need_fb = false;
+                 var fb_all_topk0 = true;
+                 for (e.sampled[0..rows.len], 0..) |tok, ri| {
+@@ -450,10 +472,12 @@ pub const Engine = struct {
+                     if (e.model.h_stage == null) try e.s.synchronize();
+                 },
+                 .sample_fallback => {
+-                    if (w.len != 2 and w.len != 3) return error.BadPlanOp;
++                    if (w.len != 2 and w.len != 3 and w.len != 4) return error.BadPlanOp;
+                     const n: usize = @intCast(w[1]);
+                     if (n == 0 or n > fwd.MAX_DECODE_ROWS) return error.BadPlanOp;
+-                    if (w.len == 3 and w[2] == 1) {
++                    if (w.len == 4 and w[2] == 2) {
++                        try e.model.sampleFallbackNucSparse(e.s, n, @bitCast(w[3]), &.{});
++                    } else if (w.len == 3 and w[2] == 1) {
+                         try e.model.sampleFallbackDist(e.s, n, &.{});
+                     } else {
+                         try e.model.sampleFallback(e.s, n, &.{});
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 7317465f..bc4eb682 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -421,6 +421,8 @@ pub const Model = struct {
+     sharded_sample_zero_unpack: bool = true,
+     sharded_sample_dist: bool = true,
+     dist_nucleus: bool = true,
++    dist_nuc_fast: bool = true,
++    attn_c1_nch64: bool = true,
+     decode_shared_ar_min_rows: usize = 2,
+     h_stage: ?*anyopaque = null,
+     h_stage_idx: u8 = 0,
+@@ -466,9 +468,9 @@ pub const Model = struct {
+         m.dec_plan32 = envBoolDefault("TF_ERGO_DEC_PLAN32", false);
+         m.q8_tc_small = envBoolDefault("TF_ERGO_Q8_TC_SMALL", true);
+         m.q8_fast_dec = envBoolDefault("TF_ERGO_Q8_FAST_DEC", true);
+-        // R27: Projection-specific Q8 c128 bitmask (default 0x0B: c128 on w7/w8 wqkv+wo & sh12/sh16 wo;
+-        // R25 low-register q8_tc on sh12/sh16 wqkv & sh20..32 -> -2.96 ms sh16, -3.65 ms sh32, 0 bit diffs!).
+-        m.q8_c128_mask = @intCast(envUsizeDefault("TF_ERGO_Q8_C128_MASK", 0x0B));
++        // R28: Projection-specific Q8 c128 bitmask (default 0x0A: c128 on wo M=7..16; R25 low-register
++        // q8_tc_nt2_m8 on wqkv M=7..8 & q8_tc on sh12/sh16 wqkv & sh20..32 -> faster w7/w8/sh8!).
++        m.q8_c128_mask = @intCast(envUsizeDefault("TF_ERGO_Q8_C128_MASK", 0x0A));
+         m.roce_sum = envBoolDefault("TF_ERGO_ROCE_SUM", true);
+         m.roce_fuse = envBoolDefault("TF_ERGO_ROCE_FUSE", true);
+         m.roce_fuse_dspark = envBoolDefault("TF_ERGO_ROCE_FUSE_DSPARK", true);
+@@ -485,6 +487,8 @@ pub const Model = struct {
+         m.sharded_sample_zero_unpack = envBoolDefault("TF_ERGO_SHARDED_SAMPLE_ZERO_UNPACK", true);
+         m.sharded_sample_dist = envBoolDefault("TF_ERGO_SHARDED_SAMPLE_DIST", true);
+         m.dist_nucleus = envBoolDefault("TF_ERGO_DIST_NUCLEUS", true);
++        m.dist_nuc_fast = envBoolDefault("TF_ERGO_DIST_NUC_FAST", true);
++        m.attn_c1_nch64 = envBoolDefault("TF_ERGO_ATTN_C1_NCH64", true);
+         m.decode_shared_ar_min_rows = envUsizeDefault("TF_ERGO_DEC_SHARED_AR_ROWS", 2);
+         m.h_stage = null;
+         m.h_stage_idx = 0;
+@@ -1294,6 +1298,10 @@ pub const Model = struct {
+         return m.w.world > 1 and m.w.world <= 8 and m.sharded_sample_dist and m.draws.dist_sharded != null;
+     }
+ 
++    pub fn useDistNucFast(m: *const Model) bool {
++        return m.dist_nuc_fast and m.draws.dist_nuc_fast != null;
++    }
++
+     fn runW8A8FusedPreQuant(m: *Model, s: Stream, xq_ptr: u64, sc_ptr: u64, mat: DenseMat, y: u64, rows: usize, n: usize, k: usize, relu2: bool) !void {
+         var a: Args = .{};
+         a.add(xq_ptr);
+@@ -1664,10 +1672,10 @@ pub const Model = struct {
+             try cuda.launch.launch(m.f_attn_build_groups, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+         }
+ 
+-        // 2. 64 layers (slot-aware split-K global decode: 16 chunks <=4K; >4K: C=1->48 (96 CTAs), C=2->36 (144 CTAs, -1.07 ms/step @32K!), C=3->24 (144 CTAs), C>=4->18 (144 CTAs))
++        // 2. 64 layers (slot-aware split-K global decode: 16 chunks <=4K; >4K: C=1->64 (128 CTAs, hits warp-parallel merge!), C=2->36 (144 CTAs), C=3->24 (144 CTAs), C>=4->18 (144 CTAs))
+         const ck_global: usize = CK;
+         const nch_global: usize = if (attn_bucket == 0) 16 else switch (attn_grp_tag) {
+-            0, 1 => 48,
++            0, 1 => if (m.attn_c1_nch64) @as(usize, 64) else 48,
+             2 => 36,
+             3 => 24,
+             else => 18,
+@@ -3957,6 +3965,7 @@ pub const Model = struct {
+                                 a.add(ci(I));
+                                 try cuda.launch.launch(m.f_exl3_r1_up_k4_fused, .{ .grid = .{ .x = u(I / 128), .y = u(maxu), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
++                            if (do_prof) try pev[7].record(s);
+                             {
+                                 var a: Args = .{};
+                                 a.add(m.b.xd);
+@@ -3971,6 +3980,7 @@ pub const Model = struct {
+                                 a.add(ci(P));
+                                 try cuda.launch.launch(m.f_exl3_r1_dn_k6_fused, .{ .grid = .{ .x = u(H / 128), .y = u(maxu), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
++                            if (do_prof) try pev[8].record(s);
+                         } else if (use_plan_dec) {
+                             // Wide-decode compact p_plan consumption: SWAP_XY=true on up_k4, WK=4 3 blk/SM on dn_k6!
+                             const tile_w: usize = if (use_plan32) 32 else 16;
+@@ -3992,6 +4002,7 @@ pub const Model = struct {
+                                 a.add(ci(top_k)); // xdiv = top_k
+                                 try cuda.launch.launch(f_up_pl, .{ .grid = .{ .x = u(I / 128), .y = u(items_pl), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
++                            if (do_prof) try pev[7].record(s);
+                             {
+                                 var a: Args = .{};
+                                 a.add(m.b.xd);
+@@ -4006,6 +4017,7 @@ pub const Model = struct {
+                                 a.add(ci(1)); // xdiv = 1
+                                 try cuda.launch.launch(f_dn_pl, .{ .grid = .{ .x = u(H / 128), .y = u(items_pl), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
++                            if (do_prof) try pev[8].record(s);
+                         } else {
+                             // Fused multi-row (rows=2..16) K2=4 up (W8 S2 SWAP_XY) + K2=6 down (WK4 WN2 3 blk/SM SWAP_XY!)
+                             {
+@@ -4025,6 +4037,7 @@ pub const Model = struct {
+                                 a.add(ci(top_k)); // xdiv = top_k
+                                 try cuda.launch.launch(m.f_exl3_grp_up_k4_fused, .{ .grid = .{ .x = u(I / 128), .y = u(maxu), .z = u(mt) }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
++                            if (do_prof) try pev[7].record(s);
+                             {
+                                 var a: Args = .{};
+                                 a.add(m.b.xd);
+@@ -4042,6 +4055,7 @@ pub const Model = struct {
+                                 const f_dn_grp = if (rows >= 10) m.f_exl3_grp_dn_k6_s4_fused else m.f_exl3_grp_dn_k6_fused;
+                                 try cuda.launch.launch(f_dn_grp, .{ .grid = .{ .x = u(H / 128), .y = u(maxu), .z = u(mt) }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
++                            if (do_prof) try pev[8].record(s);
+                         }
+                     } else {
+                         // Generic fallback for non-(4,6) bitwidths or non-shared suh
+@@ -4146,7 +4160,7 @@ pub const Model = struct {
+                             try cuda.launch.launch(m.f_dn_epi_bf16, .{ .grid = .{ .x = u(P), .y = u(H / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                         }
+                     }
+-                    if (do_prof) {
++                    if (!fast_spec and do_prof) {
+                         try pev[7].record(s);
+                         try pev[8].record(s);
+                     }
+@@ -4341,32 +4355,46 @@ pub const Model = struct {
+                     try m.draws.drawDistNucMerge(s, cand_recv, h_rows, m.w.world, m.b.argmax);
+                 }
+             } else if (head_mode == .dist_nucleus) {
+-                // R21-2: 100% in-graph distributed nucleus sampling for top_k==0, 0<top_p<1 (zero top_keys, zero Op.sample_fallback, zero Sync #2!)
+-                try m.runDenseAct(s, normed_src, m.w.lm_head, m.b.partial, h_rows, v.local_vocab, H, .bf16, false);
+-                try m.draws.drawDistNucMz(s, m.b.partial, v.local_vocab, m.b.sample_rules, m.b.argmax_pairs, h_rows);
+-                if (do_dec_dr_ovlp) try s.wait(m.ev_join); // RoCE mailbox serialize before gatherBytes
+-                try m.gatherBytes(s, m.b.argmax_pairs, m.b.argmax_recv, h_rows * 16);
+-                const hist_send = m.b.sample_scratch;
+-                const hist0 = m.b.sample_scratch + 65536;
+-                const hist1 = m.b.sample_scratch + 131072;
+-                const cand_send = m.b.sample_scratch + 196608;
+-                const cand_recv = m.b.recv;
+-                try m.draws.drawDistNucHist(s, m.b.partial, v.local_vocab, m.b.argmax_recv, h_rows, m.w.world, m.b.sample_rules, 0, hist_send, 0);
+-                if (m.w.world == 1) {
+-                    try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(hist0, hist_send, h_rows * 256 * 4, s.handle), "ergo nuc hist0");
+-                } else {
+-                    try m.comm.?.allReduce(hist_send, hist0, h_rows * 256, .f32, .sum, s.handle);
+-                }
+-                try m.draws.drawDistNucHist(s, m.b.partial, v.local_vocab, m.b.argmax_recv, h_rows, m.w.world, m.b.sample_rules, hist0, hist_send, 1);
+-                if (m.w.world == 1) {
+-                    try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(hist1, hist_send, h_rows * 256 * 4, s.handle), "ergo nuc hist1");
++                if (m.useDistNucFast()) {
++                    // R28: Exact 1-pass certified distributed nucleus sampling (deletes 3 full vocab scans + 3 serial RoCE collectives!).
++                    // Uncertified tail rows write 0xFFFFFFFF and run compact sparse-row fallback outside the graph.
++                    const fast_send = m.b.sample_scratch + 196608;
++                    const fast_recv = m.b.sample_scratch + 204800;
++                    try m.runDenseAct(s, normed_src, m.w.lm_head, m.b.partial, h_rows, v.local_vocab, H, .bf16, false);
++                    try m.draws.drawDistNucFast(s, m.b.partial, v.local_vocab, m.w.rank * v.local_vocab, m.b.sample_rules, m.b.sample_meta, fast_send, h_rows);
++                    if (do_dec_dr_ovlp) try s.wait(m.ev_join); // RoCE mailbox serialize before gatherBytes
++                    try m.gatherBytes(s, fast_send, fast_recv, h_rows * 64);
++                    if (m.w.rank == 0) {
++                        try m.draws.drawDistNucFastMerge(s, fast_recv, h_rows, m.w.world, m.b.sample_rules, m.b.argmax);
++                    }
+                 } else {
+-                    try m.comm.?.allReduce(hist_send, hist1, h_rows * 256, .f32, .sum, s.handle);
+-                }
+-                try m.draws.drawDistNucRace(s, m.b.partial, v.local_vocab, m.w.rank * v.local_vocab, m.b.argmax_recv, h_rows, m.w.world, m.b.sample_rules, m.b.sample_meta, hist0, hist1, cand_send);
+-                try m.gatherBytes(s, cand_send, cand_recv, h_rows * 16);
+-                if (m.w.rank == 0) {
+-                    try m.draws.drawDistNucMerge(s, cand_recv, h_rows, m.w.world, m.b.argmax);
++                    // R21-2: 100% in-graph distributed nucleus sampling for top_k==0, 0<top_p<1 (zero top_keys, zero Op.sample_fallback, zero Sync #2!)
++                    try m.runDenseAct(s, normed_src, m.w.lm_head, m.b.partial, h_rows, v.local_vocab, H, .bf16, false);
++                    try m.draws.drawDistNucMz(s, m.b.partial, v.local_vocab, m.b.sample_rules, m.b.argmax_pairs, h_rows);
++                    if (do_dec_dr_ovlp) try s.wait(m.ev_join); // RoCE mailbox serialize before gatherBytes
++                    try m.gatherBytes(s, m.b.argmax_pairs, m.b.argmax_recv, h_rows * 16);
++                    const hist_send = m.b.sample_scratch;
++                    const hist0 = m.b.sample_scratch + 65536;
++                    const hist1 = m.b.sample_scratch + 131072;
++                    const cand_send = m.b.sample_scratch + 196608;
++                    const cand_recv = m.b.recv;
++                    try m.draws.drawDistNucHist(s, m.b.partial, v.local_vocab, m.b.argmax_recv, h_rows, m.w.world, m.b.sample_rules, 0, hist_send, 0);
++                    if (m.w.world == 1) {
++                        try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(hist0, hist_send, h_rows * 256 * 4, s.handle), "ergo nuc hist0");
++                    } else {
++                        try m.comm.?.allReduce(hist_send, hist0, h_rows * 256, .f32, .sum, s.handle);
++                    }
++                    try m.draws.drawDistNucHist(s, m.b.partial, v.local_vocab, m.b.argmax_recv, h_rows, m.w.world, m.b.sample_rules, hist0, hist_send, 1);
++                    if (m.w.world == 1) {
++                        try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(hist1, hist_send, h_rows * 256 * 4, s.handle), "ergo nuc hist1");
++                    } else {
++                        try m.comm.?.allReduce(hist_send, hist1, h_rows * 256, .f32, .sum, s.handle);
++                    }
++                    try m.draws.drawDistNucRace(s, m.b.partial, v.local_vocab, m.w.rank * v.local_vocab, m.b.argmax_recv, h_rows, m.w.world, m.b.sample_rules, m.b.sample_meta, hist0, hist1, cand_send);
++                    try m.gatherBytes(s, cand_send, cand_recv, h_rows * 16);
++                    if (m.w.rank == 0) {
++                        try m.draws.drawDistNucMerge(s, cand_recv, h_rows, m.w.world, m.b.argmax);
++                    }
+                 }
+             } else if (head_mode == .dist_sample) {
+                 // Exact distributed sharded sampling inside decode CUDA graph (no 262K vocab allGather! 9-37 KiB RoCE gather!)
+@@ -4623,6 +4651,41 @@ pub const Model = struct {
+         }
+     }
+ 
++    /// R28: Exact compact sparse-row fallback for the rare uncertified rows in `dist_nuc_fast`.
++    /// Reuses untouched `fast_recv` at `m.b.sample_scratch + 204800` (skips mz pass!) and `m.b.partial` (0 B extra VRAM!).
++    pub fn sampleFallbackNucSparse(m: *const Model, s: Stream, total_rows: usize, fb_mask: u64, dst: []u32) !void {
++        const k: usize = @popCount(fb_mask);
++        if (k == 0) return;
++        const hist_send = m.b.sample_scratch;
++        const hist0 = m.b.sample_scratch + 65536;
++        const hist1 = m.b.sample_scratch + 131072;
++        const fast_recv = m.b.sample_scratch + 204800;
++        const cand_send = m.b.sample_scratch + 229376;
++        const cand_recv = m.b.argmax_recv;
++        const lv = m.w.view.local_vocab;
++
++        try m.draws.drawDistNucSparseHist(s, m.b.partial, lv, fast_recv, total_rows, m.w.world, fb_mask, k, m.b.sample_rules, 0, hist_send, 0);
++        if (m.w.world == 1) {
++            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(hist0, hist_send, k * 256 * 4, s.handle), "ergo nuc sp hist0");
++        } else {
++            try m.comm.?.allReduce(hist_send, hist0, k * 256, .f32, .sum, s.handle);
++        }
++
++        try m.draws.drawDistNucSparseHist(s, m.b.partial, lv, fast_recv, total_rows, m.w.world, fb_mask, k, m.b.sample_rules, hist0, hist_send, 1);
++        if (m.w.world == 1) {
++            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(hist1, hist_send, k * 256 * 4, s.handle), "ergo nuc sp hist1");
++        } else {
++            try m.comm.?.allReduce(hist_send, hist1, k * 256, .f32, .sum, s.handle);
++        }
++
++        try m.draws.drawDistNucSparseRace(s, m.b.partial, lv, m.w.rank * lv, fast_recv, total_rows, m.w.world, fb_mask, k, m.b.sample_rules, m.b.sample_meta, hist0, hist1, cand_send);
++        try m.gatherBytes(s, cand_send, cand_recv, k * 16);
++        if (m.w.rank == 0) {
++            try m.draws.drawDistNucSparseMerge(s, cand_recv, k, m.w.world, fb_mask, m.b.argmax);
++            try m.sampleDistTo(s, total_rows, dst);
++        }
++    }
++
+     /// Exact 2-round RoCE distributed 256-bin cutoff bisect + local pruned Gumbel race for top_k==0 overflow rows.
+     /// Zero full-vocab NCCL allGathers and 0 B extra VRAM (reuses m.b.sample_scratch + m.b.argmax_recv)!
+     pub fn sampleFallbackDist(m: *const Model, s: Stream, rows: usize, dst: []u32) !void {
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 18e9134a..b52949fd 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -157,6 +157,7 @@ pub const Lanes = struct {
+     tree_beta_c4: f32 = 0.72,
+     tree_cap_c4: f32 = 0.46,
+     tree_long_boost: f32 = 1.12,
++    tree_long_boost_sh: f32 = 1.12,
+     tree_q_blend: f32 = 1.00,
+     tree_q_gamma: f32 = 0.70,
+     tree_q_gamma_sh: f32 = 0.65,
+@@ -656,8 +657,8 @@ pub const Lanes = struct {
+             if (e.dr.?.is_causal) {
+                 inline for (.{ .{ 4, &draft_k4_ms }, .{ 6, &draft_k6_ms } }) |pair| {
+                     const bk = pair[0];
+-                    for (0..3) |_| try e.draft(ds_toks[0..1], ds_pos64[0..1], ds_slots[0..1], null, bk, out_tok[0..bk], out_conf[0..bk]);
+-                    var km: [5]f64 = undefined;
++                    for (0..4) |_| try e.draft(ds_toks[0..1], ds_pos64[0..1], ds_slots[0..1], null, bk, out_tok[0..bk], out_conf[0..bk]);
++                    var km: [9]f64 = undefined;
+                     for (&km, 0..) |*mm, i| {
+                         ds_toks[0] = @intCast(2000 + 7919 * i);
+                         const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+@@ -665,8 +666,11 @@ pub const Lanes = struct {
+                         mm.* = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+                     }
+                     std.mem.sort(f64, &km, {}, std.sort.asc(f64));
+-                    pair[1].* = km[km.len / 2];
++                    pair[1].* = 0.2 * (km[2] + km[3] + km[4] + km[5] + km[6]);
+                 }
++                // R28: Monotone clamp K4 <= K6 <= K8 so transient jitter never overprices K6 above K8.
++                if (draft_k6_ms > draft_s_ms[0]) draft_k6_ms = draft_s_ms[0];
++                if (draft_k4_ms > draft_k6_ms) draft_k4_ms = draft_k6_ms;
+                 std.log.info("ergo dspark causal K costs (S1): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ draft_k4_ms, draft_k6_ms, draft_s_ms[0] });
+                 for ([_]usize{ 2, 4 }) |ns_k| {
+                     if (ns_k > max_s_time) continue;
+@@ -674,8 +678,8 @@ pub const Lanes = struct {
+                     var dk6: f64 = 0.0;
+                     inline for (.{ .{ 4, &dk4 }, .{ 6, &dk6 } }) |pair| {
+                         const bk = pair[0];
+-                        for (0..3) |_| try e.draft(ds_toks[0..ns_k], ds_pos64[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
+-                        var km: [5]f64 = undefined;
++                        for (0..4) |_| try e.draft(ds_toks[0..ns_k], ds_pos64[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
++                        var km: [9]f64 = undefined;
+                         for (&km, 0..) |*mm, i| {
+                             ds_toks[0] = @intCast(3000 + 7919 * i);
+                             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+@@ -683,8 +687,10 @@ pub const Lanes = struct {
+                             mm.* = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+                         }
+                         std.mem.sort(f64, &km, {}, std.sort.asc(f64));
+-                        pair[1].* = km[km.len / 2];
++                        pair[1].* = 0.2 * (km[2] + km[3] + km[4] + km[5] + km[6]);
+                     }
++                    if (dk6 > draft_s_ms[ns_k - 1]) dk6 = draft_s_ms[ns_k - 1];
++                    if (dk4 > dk6) dk4 = dk6;
+                     if (ns_k == 2) s2_k4_ms = dk4;
+                     std.log.info("ergo dspark causal K costs (S{d}): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, dk4, dk6, draft_s_ms[ns_k - 1] });
+                 }
+@@ -1193,6 +1199,16 @@ pub const Lanes = struct {
+                             q0r, l.sh_qs_n[0], q1r, l.sh_qs_n[1], q2r, l.sh_qs_n[2], q3r, l.sh_qs_n[3],
+                             l.sh_k_cnt[0], l.sh_k_cnt[1], l.sh_k_cnt[2], qg_avg,
+                         });
++                        if (l.e.nuc_fast_rounds > 0) {
++                            std.log.info("ergo nuc_fast: fb_rounds={d}/{d} ({d:.2}%) fb_rows={d}/{d} ({d:.2}%)", .{
++                                l.e.nuc_fast_fb_rounds,
++                                l.e.nuc_fast_rounds,
++                                100.0 * @as(f64, @floatFromInt(l.e.nuc_fast_fb_rounds)) / @as(f64, @floatFromInt(l.e.nuc_fast_rounds)),
++                                l.e.nuc_fast_fb_rows,
++                                l.e.nuc_fast_rows,
++                                100.0 * @as(f64, @floatFromInt(l.e.nuc_fast_fb_rows)) / @as(f64, @floatFromInt(@max(l.e.nuc_fast_rows, 1))),
++                            });
++                        }
+                     }
+                 }
+                 if ((l.conf_cal or l.tree_conf_cal) and (is_samp or l.conf_cal_greedy)) {
+@@ -1313,7 +1329,7 @@ pub const Lanes = struct {
+         const alpha: f64 = if (is_c4) l.tree_alpha_c4 else if (is_c2) l.tree_alpha_sh else l.tree_alpha;
+         const beta: f64 = if (is_c4) l.tree_beta_c4 else if (is_c2) l.tree_beta_sh else l.tree_beta;
+         const base_cap: f64 = if (is_c4) l.tree_cap_c4 else if (is_c2) l.tree_cap_sh else l.tree_cap;
+-        const long_mult: f64 = if (s.cache_len > 4096) (if (n_lanes == 1) @as(f64, l.tree_long_boost) else 1.12) else 1.0;
++        const long_mult: f64 = if (s.cache_len > 4096) (if (n_lanes == 1) @as(f64, l.tree_long_boost) else @as(f64, l.tree_long_boost_sh)) else 1.0;
+         const cap: f64 = @min(0.85, base_cap * long_mult);
+         const x1b_sc: f64 = if (n_lanes > 1) l.tree_x1b_scale_sh else l.tree_x1b_scale;
+         const q_blend: f64 = l.tree_q_blend;
+@@ -1784,6 +1800,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .tree_beta_c4 = envFloatDefault("TF_ERGO_TREE_BETA_C4", 0.72),
+             .tree_cap_c4 = envFloatDefault("TF_ERGO_TREE_CAP_C4", 0.46),
+             .tree_long_boost = envFloatDefault("TF_ERGO_TREE_LONG_BOOST", 1.24),
++            .tree_long_boost_sh = envFloatDefault("TF_ERGO_TREE_LONG_BOOST_SH", 1.12),
+             .tree_q_blend = envFloatDefault("TF_ERGO_TREE_Q_BLEND", 1.00),
+             .tree_q_gamma = envFloatDefault("TF_ERGO_TREE_Q_GAMMA", 0.70),
+             .tree_q_gamma_sh = envFloatDefault("TF_ERGO_TREE_Q_GAMMA_SH", 0.65),

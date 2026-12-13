@@ -1,0 +1,1123 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 411362bd..f204f173 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -890,6 +890,7 @@ __device__ __forceinline__ void ergo_prompt_down_bf16(const half* __restrict__ X
+         ergo_prompt_down_bf16<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D);                                           \
+     }
+ ERGO_EXL3_PROMPT_PAIR(4)
++ERGO_EXL3_PROMPT_PAIR(5)
+ ERGO_EXL3_PROMPT_PAIR(6)
+ ERGO_EXL3_PROMPT_PAIR(8)
+ #undef ERGO_EXL3_PROMPT_PAIR
+@@ -1416,8 +1417,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_up_k6_fp8_
+     ergo_exl3_prompt_up_fp8_bm128_body<6, true>(Xu_fp8, Xu_sc, Tu, items, counts, members, svh_u, suh_d, xd_e5m2, K, N, xdiv, half_idx);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_up_k5_fp8_bm128(
++    const uint8_t* __restrict__ Xu_fp8, const float* __restrict__ Xu_sc, const uint64_t* __restrict__ Tu,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_u, const half* __restrict__ suh_d, uint8_t* __restrict__ xd_e5m2,
++    int K, int N, int xdiv) {
++    ergo_exl3_prompt_up_fp8_bm128_body<5, false>(Xu_fp8, Xu_sc, Tu, items, counts, members, svh_u, suh_d, xd_e5m2, K, N, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_up_k5_fp8_bm128_half(
++    const uint8_t* __restrict__ Xu_fp8, const float* __restrict__ Xu_sc, const uint64_t* __restrict__ Tu,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_u, const half* __restrict__ suh_d, uint8_t* __restrict__ xd_e5m2,
++    int K, int N, int xdiv, int half_idx) {
++    ergo_exl3_prompt_up_fp8_bm128_body<5, true>(Xu_fp8, Xu_sc, Tu, items, counts, members, svh_u, suh_d, xd_e5m2, K, N, xdiv, half_idx);
++}
++
+ // Native FP8 EXL3 Prompt down_proj (K2=6, BM=64, BN=256 Direct FP8 e4m3 x e5m2, drop-in for 2-phase TPM=64, 0 spills):
+-template <bool USE_DYN_FLAG, bool TP4_QUARTER = false>
++template <bool USE_DYN_FLAG, bool TP4_QUARTER = false, int K2 = 6>
+ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm64_body(
+     const uint8_t* __restrict__ Xd_e5m2,
+     const uint64_t* __restrict__ Td,
+@@ -1432,7 +1449,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm64_body(
+     uint32_t* __restrict__ ready_flag,
+     int q_rows = 0,
+     int m1_rows = 0) {
+-    constexpr int K2 = 6, ST = 3;
++    constexpr int ST = 3;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = TPM * ERGO_BK;                    // 4096
+     constexpr int W_BYTES = 16 * ERGO_KT * TW * 4;            // 6144
+@@ -1645,17 +1662,48 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp
+     ergo_exl3_prompt_down_k6_fp8_bm64_body<true, true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, m0_rows, m1_rows);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_e5m2_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D) {
++    ergo_exl3_prompt_down_k6_fp8_bm64_body<false, false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, nullptr, nullptr, nullptr);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_bm64_bf16_dyn(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
++    const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag) {
++    ergo_exl3_prompt_down_k6_fp8_bm64_body<true, false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_bm64_tp4q_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int q_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm64_body<false, true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, nullptr, nullptr, nullptr, q_rows, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_bm64_tp4q_dyn_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
++    const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag,
++    int m0_rows, int m1_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm64_body<true, true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, m0_rows, m1_rows);
++}
++
+ // Native FP8 EXL3 Prompt down_proj (K2=6, BM=128, BN=128 Coop double-buffered BBUF, 0 spills):
+ // Reads FP8 E5M2 Xd, decodes 3bpw MCG weights -> E4M3 cooperatively, writes BF16 y directly (st.global.cs + 2-slice epi)!
+ // When USE_DYN_FLAG=true, signals ready_flag[0]=1 as soon as all MB0/mixed items (item < c_mb0) finish, releasing s_aux mid-kernel!
+-template <int PART_MODE>
++template <int PART_MODE, int K2 = 6>
+ __device__ __forceinline__ void ergo_prompt_dn_k6_kloop(
+     unsigned char* smem, unsigned char* bbuf,
+     const uint8_t* const (&x_src)[2], const int (&x_dst_off)[2], const int (&x_bytes)[2],
+     const uint32_t* w_src, size_t w_chunk_stride, bool w_en, int wpos,
+     const int (&w_idx)[2], int chunks, int wm, int wn, int warp, int lane, int cnt,
+     float (&acc)[2][8][4]) {
+-    constexpr int K2 = 6, BM = 128, BN = 128, BK = 64, KT = 4;
++    constexpr int BM = 128, BN = 128, BK = 64, KT = 4;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = BM * BK;
+     constexpr int W_BYTES = (BN / 16) * KT * TW * 4;
+@@ -1819,7 +1867,7 @@ __device__ __forceinline__ void ergo_prompt_dn_k6_kloop(
+     cp_wait<0>();
+ }
+ 
+-template <bool USE_DYN_FLAG, bool TP4_QUARTER = false>
++template <bool USE_DYN_FLAG, bool TP4_QUARTER = false, int K2 = 6>
+ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm128_body(
+     const uint8_t* __restrict__ Xd_e5m2,
+     const uint64_t* __restrict__ Td,
+@@ -1834,7 +1882,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm128_body(
+     uint32_t* __restrict__ ready_flag,
+     int q_rows = 0,
+     int m1_rows = 0) {
+-    constexpr int K2 = 6, BM = 128, BN = 128, BK = 64, KT = 4, ST = 3;
++    constexpr int BM = 128, BN = 128, BK = 64, KT = 4, ST = 3;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = BM * BK;
+     constexpr int W_BYTES = (BN / 16) * KT * TW * 4;
+@@ -1891,9 +1939,9 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm128_body(
+         for (int jb = 0; jb < 8; ++jb)
+             acc[i][jb][0] = acc[i][jb][1] = acc[i][jb][2] = acc[i][jb][3] = 0.0f;
+ 
+-    if (cnt == BM) ergo_prompt_dn_k6_kloop<0>(smem, bbuf, x_src, x_dst_off, x_bytes, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
+-    else if (cnt <= 64) ergo_prompt_dn_k6_kloop<1>(smem, bbuf, x_src, x_dst_off, x_bytes, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
+-    else ergo_prompt_dn_k6_kloop<2>(smem, bbuf, x_src, x_dst_off, x_bytes, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
++    if (cnt == BM) ergo_prompt_dn_k6_kloop<0, K2>(smem, bbuf, x_src, x_dst_off, x_bytes, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
++    else if (cnt <= 64) ergo_prompt_dn_k6_kloop<1, K2>(smem, bbuf, x_src, x_dst_off, x_bytes, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
++    else ergo_prompt_dn_k6_kloop<2, K2>(smem, bbuf, x_src, x_dst_off, x_bytes, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
+     __syncthreads();
+ 
+     constexpr int ED_STRIDE = 132;
+@@ -1993,6 +2041,37 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp
+     ergo_exl3_prompt_down_k6_fp8_bm128_body<true, true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, m0_rows, m1_rows);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_bm128_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D) {
++    ergo_exl3_prompt_down_k6_fp8_bm128_body<false, false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, nullptr, nullptr, nullptr);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_bm128_bf16_dyn(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
++    const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag) {
++    ergo_exl3_prompt_down_k6_fp8_bm128_body<true, false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_bm128_tp4q_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int q_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm128_body<false, true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, nullptr, nullptr, nullptr, q_rows, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k5_fp8_bm128_tp4q_dyn_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
++    const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag,
++    int m0_rows, int m1_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm128_body<true, true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, m0_rows, m1_rows);
++}
++
+ // 1-block GPU flag waiter for single-launch dynamic-flag ex_dn (uses 1 of 96 CTA slots on s_aux -> deadlock-free, 6 regs, 0 spills!)
+ extern "C" __global__ void __launch_bounds__(32) ergo_wait_flag_u32(const uint32_t* __restrict__ flag) {
+     if (threadIdx.x == 0) {
+@@ -2628,6 +2707,13 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_decode_r1_dn_k6_fuse
+     ergo_decode_r1_body<6, 8, true>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, P, 1, 1);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_decode_r1_dn_k5_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_dn,
++    __nv_bfloat16* __restrict__ ey, int K, int N, int P) {
++    ergo_decode_r1_body<5, 8, true>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, P, 1, 1);
++}
++
+ // Fused w1 up_k4/k6 (STAGES=2, SWAP_XY=true, 0 spills, supports xdiv for non-shared suh_up):
+ template <int K2>
+ __device__ __forceinline__ void ergo_exl3_decode_r1_up_fused_body(
+@@ -2764,6 +2850,13 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_decode_r1_up_k6_fuse
+     ergo_exl3_decode_r1_up_fused_body<6>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, xdiv);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_decode_r1_up_k5_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int xdiv) {
++    ergo_exl3_decode_r1_up_fused_body<5>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, xdiv);
++}
++
+ // Specialized multi-row (rows=2..255) EXL3 mul1 grouped kernel: compile-time K2, no 15-way switch, xdiv support!
+ template <int K2>
+ __device__ __forceinline__ void ergo_grouped_spec(
+@@ -2847,6 +2940,13 @@ extern "C" __global__ void __launch_bounds__(128) ergo_exl3_grouped_k6(
+     ergo_grouped_spec<6>(X, T_ptrs, uids, ucount, members, z, K, N, P, sk, maxm, slots, xdiv);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128) ergo_exl3_grouped_k5(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, float* __restrict__ z,
++    int K, int N, int P, int sk, int maxm, int slots, int xdiv) {
++    ergo_grouped_spec<5>(X, T_ptrs, uids, ucount, members, z, K, N, P, sk, maxm, slots, xdiv);
++}
++
+ // Fused multi-row (rows=2..255) EXL3 mcg grouped decode with coalesced 16-byte cp.async weight staging!
+ // Reuses a single SMEM union for both weight staging and epilogue reduction (zero extra DRAM traffic).
+ //   FUSED_UP = true  (K2=4, W=8, STAGES=2, SWAP_XY=false, SKIP_X1=false): fwht128 -> *svh -> bf16r -> relu2 -> bf16r -> *suh_dn -> fwht128 -> half xd[P, N]
+@@ -3110,6 +3210,34 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_dn_k6_s4_fus
+     ergo_grouped_fused_spec<6, false, 8, 4, true, true, false>(X, T_ptrs, uids, ucount, members, svh_dn, nullptr, ey, K, N, maxm, slots, xdiv);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_up_k5_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int maxm, int slots, int xdiv) {
++    ergo_grouped_fused_spec<5, true, 8, 3, true, true>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, maxm, slots, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_up_k5_s4_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int maxm, int slots, int xdiv) {
++    ergo_grouped_fused_spec<5, true, 8, 4, true, true>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, maxm, slots, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_dn_k5_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_dn,
++    __nv_bfloat16* __restrict__ ey, int K, int N, int maxm, int slots, int xdiv) {
++    ergo_grouped_fused_spec<5, false, 8, 3, true, true, false>(X, T_ptrs, uids, ucount, members, svh_dn, nullptr, ey, K, N, maxm, slots, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_dn_k5_s4_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_dn,
++    __nv_bfloat16* __restrict__ ey, int K, int N, int maxm, int slots, int xdiv) {
++    ergo_grouped_fused_spec<5, false, 8, 4, true, true, false>(X, T_ptrs, uids, ucount, members, svh_dn, nullptr, ey, K, N, maxm, slots, xdiv);
++}
++
+ // R35 mul1 Decode Grouped Split-K up_k6 (W=4, STAGES=4, 128t, 4 CTAs/SM, 0 spills, 0 odd LDGSTS, self-resetting sk_cnt):
+ // Eliminates GB10 48-SM wave quantization at N=1024 (grid.x=8): -4.42 ms @ w2, -3.52 ms @ w4, -5.09 ms @ w9, -8.03 ms @ sh12!
+ template <int K2, int W, int STAGES, int SK>
+@@ -3299,6 +3427,14 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_grouped_up_k6_w4_
+     ergo_grouped_up_sk_body<6, 4, 4, 3>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, sk_buf, sk_cnt, K, N, maxm, slots, xdiv);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_grouped_up_k5_w4_s4_sk3(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt,
++    int K, int N, int maxm, int slots, int xdiv) {
++    ergo_grouped_up_sk_body<5, 4, 4, 3>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, sk_buf, sk_cnt, K, N, maxm, slots, xdiv);
++}
++
+ // Wide-decode compact p_plan (tile=16, sh20..sh36): WK=4, WN=2, NT=4, STAGES=4 -> 77-80 regs, 16,960 B SMEM, 3 CTAs/SM (+50% occupancy!), 0 spills!
+ template <int K2, bool FUSED_UP, int STAGES>
+ __device__ __forceinline__ void ergo_plan16_wk4wn2_spec(
+@@ -3505,6 +3641,20 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_dn_k6_pla
+     ergo_plan16_wk4wn2_spec<6, false, 4>(X, T_ptrs, items, counts, members, svh_dn, nullptr, ey, K, N, xdiv);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_up_k5_plan_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int xdiv) {
++    ergo_plan16_wk4wn2_spec<5, true, 4>(X, T_ptrs, items, counts, members, svh_up, suh_dn, xd, K, N, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_dn_k5_plan_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_dn,
++    __nv_bfloat16* __restrict__ ey, int K, int N, int xdiv) {
++    ergo_plan16_wk4wn2_spec<5, false, 4>(X, T_ptrs, items, counts, members, svh_dn, nullptr, ey, K, N, xdiv);
++}
++
+ // Zero-Spill M=32 wide-decode plan_fused (rows>=25, sh32/sh36): eliminates 2x 20 MiB hot-expert DRAM reloads!
+ // WK=4 K-warps x WN=2 N-halves (NT=4 tiles/warp, compile-time peeled 4-half epilogue -> 0 B stack frame, 120-122 regs!)
+ template <int K2, bool FUSED_UP, int STAGES, bool SWAP_XY>
+@@ -3738,9 +3888,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_grouped_dn_k6_pla
+     ergo_grouped_plan32_fused_spec<6, false, 2, true>(X, T_ptrs, items, counts, members, svh_dn, nullptr, ey, K, N, xdiv);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_grouped_up_k5_plan32_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int xdiv) {
++    ergo_grouped_plan32_fused_spec<5, true, 2, true>(X, T_ptrs, items, counts, members, svh_up, suh_dn, xd, K, N, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_grouped_dn_k5_plan32_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ items,
++    const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_dn,
++    __nv_bfloat16* __restrict__ ey, int K, int N, int xdiv) {
++    ergo_grouped_plan32_fused_spec<5, false, 2, true>(X, T_ptrs, items, counts, members, svh_dn, nullptr, ey, K, N, xdiv);
++}
++
+ // R31 TP=4 I=1024 Specialized Short-K ex_dn (WK=4, WN=2, NT=4, STAGES=4, EVICT=true):
+ // 72 regs, 16.96 KiB SMEM, 3 CTAs/SM, per_warp=16 K-tiles (-2.13 ms cold @ sh16, 0 spills, 0 odd LDGSTS!).
+-extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_dn_k6_wk4wn2_s4(
++template <int K2>
++__device__ __forceinline__ void ergo_exl3_grouped_dn_k6_wk4wn2_s4_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
+@@ -3750,7 +3915,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_dn_k6_wk4
+     if (u >= ucount[0]) return;
+     const int nblock = blockIdx.x;
+     const int mtile = blockIdx.z;
+-    constexpr int K2 = 6, M = 16, WK = 4, NT = 4, STAGES = 4;
++    constexpr int M = 16, WK = 4, NT = 4, STAGES = 4;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int e = uids[u];
+@@ -3900,6 +4065,22 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_dn_k6_wk4
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_dn_k6_wk4wn2_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int maxm, int slots, int xdiv) {
++    ergo_exl3_grouped_dn_k6_wk4wn2_s4_body<6>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, maxm, slots, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grouped_dn_k5_wk4wn2_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int maxm, int slots, int xdiv) {
++    ergo_exl3_grouped_dn_k6_wk4wn2_s4_body<5>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, maxm, slots, xdiv);
++}
++
+ // Load-time EXL3 mul1 dense dequantization kernels:
+ //   1. ergo_exl3_mul1_unpack_k{6,8,10,12}: decode trellis [K/16, N/16, k2*8] -> FWHT_K * suh -> half W_tmp[K, N]
+ //   2. ergo_exl3_mul1_rot_n_transpose: FWHT_N * svh + transpose -> bf16 W_out[N, K]
+@@ -4390,14 +4571,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_rot_in_fp8_1r(
+ // R37: Unified Hidden-Stripe TP=4 EXL3 mul1 K2=6 down_proj (K=4096, N=2048)
+ // Reads X[4, P_stride, 1024] directly (zero transpose!), writes ey[P, 2048].
+ // ============================================================================
+-template <int W, int STAGES, int SK>
++template <int W, int STAGES, int SK, int K2 = 6>
+ __device__ __forceinline__ void ergo_r1_dn_k6_hs_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
+     float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt,
+     int K, int N, int P_stride) {
+-    constexpr int K2 = 6, NT = 8;
++    constexpr int NT = 8;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int nblock = blockIdx.x, item = blockIdx.y;
+@@ -4549,17 +4730,26 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_r1_dn_k6_hs_w4_s4
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
+     float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt, int K, int N, int P_stride) {
+-    ergo_r1_dn_k6_hs_body<4, 4, 4>(X, T_ptrs, uids, ucount, members, svh_dn, ey, sk_buf, sk_cnt, K, N, P_stride);
++    ergo_r1_dn_k6_hs_body<4, 4, 4, 6>(X, T_ptrs, uids, ucount, members, svh_dn, ey, sk_buf, sk_cnt, K, N, P_stride);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_r1_dn_k5_hs_w4_s4_sk4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt, int K, int N, int P_stride) {
++    ergo_r1_dn_k6_hs_body<4, 4, 4, 5>(X, T_ptrs, uids, ucount, members, svh_dn, ey, sk_buf, sk_cnt, K, N, P_stride);
+ }
+ 
+ // R38: rows=1 Split-K=2 up_k6 (W=4, NT=8, STAGES=4, 128t, 4 CTAs/SM, 0 spills, exact divisibility 512/(2*4)=64)
+-extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_r1_up_k6_w4_s4_sk2(
++template <int K2>
++__device__ __forceinline__ void ergo_exl3_r1_up_k6_w4_s4_sk2_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_up, const half* __restrict__ suh_dn,
+     half* __restrict__ xd, float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt,
+     int K, int N, int xdiv) {
+-    constexpr int K2 = 6, W = 4, NT = 8, STAGES = 4, SK = 2;
++    constexpr int W = 4, NT = 8, STAGES = 4, SK = 2;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int nblock = blockIdx.x, item = blockIdx.y, sk = blockIdx.z;
+@@ -4712,15 +4902,34 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_r1_up_k6_w4_s4_sk
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_r1_up_k6_w4_s4_sk2(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_up, const half* __restrict__ suh_dn,
++    half* __restrict__ xd, float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt,
++    int K, int N, int xdiv) {
++    ergo_exl3_r1_up_k6_w4_s4_sk2_body<6>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, sk_buf, sk_cnt, K, N, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_r1_up_k5_w4_s4_sk2(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_up, const half* __restrict__ suh_dn,
++    half* __restrict__ xd, float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt,
++    int K, int N, int xdiv) {
++    ergo_exl3_r1_up_k6_w4_s4_sk2_body<5>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, sk_buf, sk_cnt, K, N, xdiv);
++}
++
+ // R38: Grouped up_k6 WK=4, WN=2, NT=4, STAGES=4 (76 regs, 16960 B SMEM, 3 CTAs/SM, 0 spills) for rows=7..16!
+-extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_up_k6_wk4wn2_s4(
++template <int K2>
++__device__ __forceinline__ void ergo_exl3_grp_up_k6_wk4wn2_s4_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_up, const half* __restrict__ suh_dn, half* __restrict__ xd,
+     int K, int N, int maxm, int slots, int xdiv) {
+     const int nblock = blockIdx.x, u = blockIdx.y, mtile = blockIdx.z;
+     if (u >= ucount[0]) return;
+-    constexpr int K2 = 6, M = 16, WK = 4, NT = 4, STAGES = 4;
++    constexpr int M = 16, WK = 4, NT = 4, STAGES = 4;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int e = uids[u];
+@@ -4869,7 +5078,24 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_up_k6_wk4wn2_
+     }
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_wk4wn2_s4(
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_up_k6_wk4wn2_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_up, const half* __restrict__ suh_dn, half* __restrict__ xd,
++    int K, int N, int maxm, int slots, int xdiv) {
++    ergo_exl3_grp_up_k6_wk4wn2_s4_body<6>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, maxm, slots, xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_up_k5_wk4wn2_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_up, const half* __restrict__ suh_dn, half* __restrict__ xd,
++    int K, int N, int maxm, int slots, int xdiv) {
++    ergo_exl3_grp_up_k6_wk4wn2_s4_body<5>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, maxm, slots, xdiv);
++}
++
++template <int K2>
++__device__ __forceinline__ void ergo_exl3_grp_dn_k6_hs_wk4wn2_s4_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
+@@ -4877,7 +5103,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_wk4w
+     const int u = blockIdx.y;
+     if (u >= ucount[0]) return;
+     const int nblock = blockIdx.x, mtile = blockIdx.z;
+-    constexpr int K2 = 6, M = 16, WK = 4, NT = 4, STAGES = 4;
++    constexpr int M = 16, WK = 4, NT = 4, STAGES = 4;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int e = uids[u];
+@@ -5026,7 +5252,24 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_wk4w
+     }
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_grp_dn_k6_hs_w4_s4_sk2(
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_wk4wn2_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int maxm, int slots) {
++    ergo_exl3_grp_dn_k6_hs_wk4wn2_s4_body<6>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, maxm, slots);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k5_hs_wk4wn2_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int maxm, int slots) {
++    ergo_exl3_grp_dn_k6_hs_wk4wn2_s4_body<5>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, maxm, slots);
++}
++
++template <int K2>
++__device__ __forceinline__ void ergo_exl3_grp_dn_k6_hs_w4_s4_sk2_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
+@@ -5034,7 +5277,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_grp_dn_k6_hs_w4_s
+     int K, int N, int maxm, int slots) {
+     const int nblock = blockIdx.x, u = blockIdx.y, sk = blockIdx.z;
+     if (u >= ucount[0]) return;
+-    constexpr int K2 = 6, M = 16, W = 4, NT = 8, STAGES = 4, SK = 2;
++    constexpr int M = 16, W = 4, NT = 8, STAGES = 4, SK = 2;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int e = uids[u];
+@@ -5211,14 +5454,33 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_grp_dn_k6_hs_w4_s
+     }
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grp_dn_k6_hs_w8_s4(
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_grp_dn_k6_hs_w4_s4_sk2(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt,
++    int K, int N, int maxm, int slots) {
++    ergo_exl3_grp_dn_k6_hs_w4_s4_sk2_body<6>(X, T_ptrs, uids, ucount, members, svh_dn, ey, sk_buf, sk_cnt, K, N, maxm, slots);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_grp_dn_k5_hs_w4_s4_sk2(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    float* __restrict__ sk_buf, uint32_t* __restrict__ sk_cnt,
++    int K, int N, int maxm, int slots) {
++    ergo_exl3_grp_dn_k6_hs_w4_s4_sk2_body<5>(X, T_ptrs, uids, ucount, members, svh_dn, ey, sk_buf, sk_cnt, K, N, maxm, slots);
++}
++
++template <int K2>
++__device__ __forceinline__ void ergo_exl3_grp_dn_k6_hs_w8_s4_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
+     const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
+     int K, int N, int maxm, int slots) {
+     const int nblock = blockIdx.x, u = blockIdx.y, mtile = blockIdx.z;
+     if (u >= ucount[0]) return;
+-    constexpr int K2 = 6, M = 16, W = 8, NT = 8, STAGES = 4;
++    constexpr int M = 16, W = 8, NT = 8, STAGES = 4;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int e = uids[u];
+@@ -5361,7 +5623,24 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grp_dn_k6_hs_w8_s4(
+     }
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_plan16(
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grp_dn_k6_hs_w8_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int maxm, int slots) {
++    ergo_exl3_grp_dn_k6_hs_w8_s4_body<6>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, maxm, slots);
++}
++
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grp_dn_k5_hs_w8_s4(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ uids, const int* __restrict__ ucount, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int maxm, int slots) {
++    ergo_exl3_grp_dn_k6_hs_w8_s4_body<5>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, maxm, slots);
++}
++
++template <int K2>
++__device__ __forceinline__ void ergo_exl3_grp_dn_k6_hs_plan16_body(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
+     const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+     const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
+@@ -5369,7 +5648,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_plan
+     const int u = blockIdx.y;
+     if (u >= counts[0]) return;
+     const int nblock = blockIdx.x;
+-    constexpr int K2 = 6, M = 16, WK = 4, NT = 4, STAGES = 4;
++    constexpr int M = 16, WK = 4, NT = 4, STAGES = 4;
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     constexpr int SLAB_W = NT * TW, SLAB_U4 = SLAB_W / 4;
+     const int e = items[3 * u], first = items[3 * u + 1], cnt = items[3 * u + 2];
+@@ -5507,7 +5786,23 @@ extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_plan
+     }
+ }
+ 
+-template <bool SPLIT_HALF>
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k6_hs_plan16(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int P_stride) {
++    ergo_exl3_grp_dn_k6_hs_plan16_body<6>(X, T_ptrs, items, counts, members, svh_dn, ey, K, N, P_stride);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 3) ergo_exl3_grp_dn_k5_hs_plan16(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_dn, __nv_bfloat16* __restrict__ ey,
++    int K, int N, int P_stride) {
++    ergo_exl3_grp_dn_k6_hs_plan16_body<5>(X, T_ptrs, items, counts, members, svh_dn, ey, K, N, P_stride);
++}
++
++template <bool SPLIT_HALF, int K2 = 6>
+ __device__ __forceinline__ void ergo_exl3_prompt_dn_k6_fp8_bm64_hs_body(
+     const uint8_t* __restrict__ Xd_e5m2,
+     const uint64_t* __restrict__ Td,
+@@ -5518,7 +5813,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_dn_k6_fp8_bm64_hs_body(
+     __nv_bfloat16* __restrict__ y,
+     float* __restrict__ sum_sq_blk,
+     int K, int D, int P_stride) {
+-    constexpr int K2 = 6, ST = 3;
++    constexpr int ST = 3;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = TPM * ERGO_BK;
+     constexpr int W_BYTES = 16 * ERGO_KT * TW * 4;
+@@ -5700,10 +5995,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_dn_k6_fp8_
+     const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+     const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
+     int K, int D, int P_stride) {
+-    ergo_exl3_prompt_dn_k6_fp8_bm64_hs_body<true>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++    ergo_exl3_prompt_dn_k6_fp8_bm64_hs_body<true, 6>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_dn_k5_fp8_bm64_hs(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_fp8_bm64_hs_body<false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_dn_k5_fp8_bm64_hs_half(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_fp8_bm64_hs_body<true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
+ }
+ 
+-template <int PART_MODE, bool SPLIT_HALF = false>
++template <int PART_MODE, bool SPLIT_HALF = false, int K2 = 6>
+ __device__ __forceinline__ void ergo_prompt_dn_k6_hs_kloop(
+     unsigned char* smem, unsigned char* bbuf,
+     const uint8_t* const (&x_src)[2], const int (&x_dst_off)[2], const int (&x_bytes)[2],
+@@ -5711,7 +6022,7 @@ __device__ __forceinline__ void ergo_prompt_dn_k6_hs_kloop(
+     const uint32_t* w_src, size_t w_chunk_stride, bool w_en, int wpos,
+     const int (&w_idx)[2], int chunks, int wm, int wn, int warp, int lane, int cnt,
+     float (&acc)[2][8][4]) {
+-    constexpr int K2 = 6, BM = 128, BN = 128, BK = 64, KT = 4;
++    constexpr int BM = 128, BN = 128, BK = 64, KT = 4;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = BM * BK;
+     constexpr int W_BYTES = (BN / 16) * KT * TW * 4;
+@@ -5862,7 +6173,7 @@ __device__ __forceinline__ void ergo_prompt_dn_k6_hs_kloop(
+     cp_wait<0>();
+ }
+ 
+-template <bool SPLIT_HALF>
++template <bool SPLIT_HALF, int K2 = 6>
+ __device__ __forceinline__ void ergo_exl3_prompt_dn_k6_fp8_bm128_hs_body(
+     const uint8_t* __restrict__ Xd_e5m2,
+     const uint64_t* __restrict__ Td,
+@@ -5873,7 +6184,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_dn_k6_fp8_bm128_hs_body(
+     __nv_bfloat16* __restrict__ y,
+     float* __restrict__ sum_sq_blk,
+     int K, int D, int P_stride) {
+-    constexpr int K2 = 6, BM = 128, BN = 128, BK = 64, KT = 4, ST = 3;
++    constexpr int BM = 128, BN = 128, BK = 64, KT = 4, ST = 3;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = BM * BK;
+     constexpr int W_BYTES = (BN / 16) * KT * TW * 4;
+@@ -5933,11 +6244,11 @@ __device__ __forceinline__ void ergo_exl3_prompt_dn_k6_fp8_bm128_hs_body(
+ 
+     const int wm = warp >> 2, wn = warp & 3;
+     if (cnt == BM) {
+-        ergo_prompt_dn_k6_hs_kloop<0, SPLIT_HALF>(smem, bbuf, x_src, x_dst_off, x_bytes, x_slab_stride, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
++        ergo_prompt_dn_k6_hs_kloop<0, SPLIT_HALF, K2>(smem, bbuf, x_src, x_dst_off, x_bytes, x_slab_stride, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
+     } else if (cnt <= 64) {
+-        ergo_prompt_dn_k6_hs_kloop<1, SPLIT_HALF>(smem, bbuf, x_src, x_dst_off, x_bytes, x_slab_stride, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
++        ergo_prompt_dn_k6_hs_kloop<1, SPLIT_HALF, K2>(smem, bbuf, x_src, x_dst_off, x_bytes, x_slab_stride, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
+     } else {
+-        ergo_prompt_dn_k6_hs_kloop<2, SPLIT_HALF>(smem, bbuf, x_src, x_dst_off, x_bytes, x_slab_stride, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
++        ergo_prompt_dn_k6_hs_kloop<2, SPLIT_HALF, K2>(smem, bbuf, x_src, x_dst_off, x_bytes, x_slab_stride, w_src, w_chunk_stride, w_en, wpos, w_idx, chunks, wm, wn, warp, lane, cnt, acc);
+     }
+     __syncthreads();
+ 
+@@ -5997,7 +6308,23 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_dn_k6_fp8_
+     const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+     const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
+     int K, int D, int P_stride) {
+-    ergo_exl3_prompt_dn_k6_fp8_bm128_hs_body<true>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++    ergo_exl3_prompt_dn_k6_fp8_bm128_hs_body<true, 6>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_dn_k5_fp8_bm128_hs(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_fp8_bm128_hs_body<false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_dn_k5_fp8_bm128_hs_half(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_fp8_bm128_hs_body<true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
+ }
+ 
+ // R39: Zero-bbuf Single-Barrier ST=3 1x4 Narrow-Expert FP8 Prefill Kernels (BM=32/64, BN=128, 4 CTAs/SM, 0 spills, 0 bit diffs!)
+@@ -6024,7 +6351,7 @@ __device__ __forceinline__ void ergo_pack_exl3_e4m3_k16_fast(
+     a1 = __byte_perm(s10, s11, perm);
+ }
+ 
+-template <int BM, bool SPLIT_HALF>
++template <int BM, bool SPLIT_HALF, int K2 = 6>
+ __device__ __forceinline__ void ergo_exl3_prompt_up_k6_zbuf_bn128_body(
+     const uint8_t* __restrict__ Xu_fp8,
+     const float* __restrict__ Xu_sc,
+@@ -6036,7 +6363,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_up_k6_zbuf_bn128_body(
+     const half* __restrict__ suh_d,
+     uint8_t* __restrict__ xd_e5m2,
+     int K, int N, int xdiv, int half_idx = 0) {
+-    constexpr int K2 = 6, BK = 64, KT = 4, ST = 3;
++    constexpr int BK = 64, KT = 4, ST = 3;
+     constexpr int NW = 4, NT = 128, NB_T = 8;
+     constexpr int M_GRP = BM / 16, J_NUM = BM / 8;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+@@ -6237,7 +6564,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_up_k6_zbuf_bn128_body(
+     }
+ }
+ 
+-template <int BM, bool SPLIT_HALF>
++template <int BM, bool SPLIT_HALF, int K2 = 6>
+ __device__ __forceinline__ void ergo_exl3_prompt_dn_k6_hs_zbuf_bn128_body(
+     const uint8_t* __restrict__ Xd_e5m2,
+     const uint64_t* __restrict__ Td,
+@@ -6248,7 +6575,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_dn_k6_hs_zbuf_bn128_body(
+     __nv_bfloat16* __restrict__ y,
+     float* __restrict__ sum_sq_blk,
+     int K, int D, int P_stride) {
+-    constexpr int K2 = 6, BK = 64, KT = 4, ST = 3;
++    constexpr int BK = 64, KT = 4, ST = 3;
+     constexpr int NW = 4, NT = 128, NB_T = 8;
+     constexpr int M_GRP = BM / 16, J_NUM = BM / 8;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+@@ -6499,3 +6826,60 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_dn_k6_fp8_
+     int K, int D, int P_stride) {
+     ergo_exl3_prompt_dn_k6_hs_zbuf_bn128_body<64, true>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
+ }
++
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_up_k5_fp8_bm32(
++    const uint8_t* __restrict__ Xu_fp8, const float* __restrict__ Xu_sc, const uint64_t* __restrict__ Tu,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_u, const half* __restrict__ suh_d, uint8_t* __restrict__ xd_e5m2,
++    int K, int N, int xdiv) {
++    ergo_exl3_prompt_up_k6_zbuf_bn128_body<32, false, 5>(Xu_fp8, Xu_sc, Tu, items, counts, members, svh_u, suh_d, xd_e5m2, K, N, xdiv);
++}
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_up_k5_fp8_bm32_half(
++    const uint8_t* __restrict__ Xu_fp8, const float* __restrict__ Xu_sc, const uint64_t* __restrict__ Tu,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_u, const half* __restrict__ suh_d, uint8_t* __restrict__ xd_e5m2,
++    int K, int N, int xdiv, int half_idx) {
++    ergo_exl3_prompt_up_k6_zbuf_bn128_body<32, true, 5>(Xu_fp8, Xu_sc, Tu, items, counts, members, svh_u, suh_d, xd_e5m2, K, N, xdiv, half_idx);
++}
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_up_k5_fp8_bm64(
++    const uint8_t* __restrict__ Xu_fp8, const float* __restrict__ Xu_sc, const uint64_t* __restrict__ Tu,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_u, const half* __restrict__ suh_d, uint8_t* __restrict__ xd_e5m2,
++    int K, int N, int xdiv) {
++    ergo_exl3_prompt_up_k6_zbuf_bn128_body<64, false, 5>(Xu_fp8, Xu_sc, Tu, items, counts, members, svh_u, suh_d, xd_e5m2, K, N, xdiv);
++}
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_up_k5_fp8_bm64_half(
++    const uint8_t* __restrict__ Xu_fp8, const float* __restrict__ Xu_sc, const uint64_t* __restrict__ Tu,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_u, const half* __restrict__ suh_d, uint8_t* __restrict__ xd_e5m2,
++    int K, int N, int xdiv, int half_idx) {
++    ergo_exl3_prompt_up_k6_zbuf_bn128_body<64, true, 5>(Xu_fp8, Xu_sc, Tu, items, counts, members, svh_u, suh_d, xd_e5m2, K, N, xdiv, half_idx);
++}
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_dn_k5_fp8_bm32_hs(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_hs_zbuf_bn128_body<32, false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_dn_k5_fp8_bm32_hs_half(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_hs_zbuf_bn128_body<32, true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_dn_k5_fp8_bm64_hs_bn128(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_hs_zbuf_bn128_body<64, false, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_exl3_prompt_dn_k5_fp8_bm64_hs_bn128_half(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, float* __restrict__ sum_sq_blk,
++    int K, int D, int P_stride) {
++    ergo_exl3_prompt_dn_k6_hs_zbuf_bn128_body<64, true, 5>(Xd_e5m2, Td, items, counts, members, svh_d, y, sum_sq_blk, K, D, P_stride);
++}
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 049ea115..0884cc0a 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -174,8 +174,8 @@ pub const Model = struct {
+     m_experts: cuda.Module,
+     g_router: cuda.grouped.Router,
+     p_plan: cuda.grouped.Plan,
+-    f_prompt_up: [3]cuda.Function, // k2 = 4, 6, 8
+-    f_prompt_dn: [3]cuda.Function, // k2 = 4, 6, 8
++    f_prompt_up: [4]cuda.Function, // k2 = 4, 5, 6, 8
++    f_prompt_dn: [4]cuda.Function, // k2 = 4, 5, 6, 8
+     f_merge_items_128: cuda.Function,
+     f_bucket_items_32_64_128: cuda.Function,
+     f_prompt_up_k4_fp8: cuda.Function,
+@@ -601,31 +601,41 @@ pub const Model = struct {
+         errdefer m.m_experts.unload();
+         m.g_router = try cuda.grouped.Router.resolve(m.m_experts);
+ 
++        var up_k5 = false;
++        var dn_k5 = false;
++        for (w.layers) |L| {
++            if (L.is_moe) {
++                if (L.experts.uniform_up_k2 == 5) up_k5 = true;
++                if (L.experts.uniform_dn_k2 == 5) dn_k5 = true;
++            }
++        }
+         m.f_prompt_up = .{
+             try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k4"),
++            try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k5"),
+             try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k6"),
+             try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k8"),
+         };
+         m.f_prompt_dn = .{
+             try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k4_bf16"),
++            try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k5_bf16"),
+             try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_bf16"),
+             try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k8_bf16"),
+         };
+         m.f_merge_items_128 = try m.exl3_ex.mod.function("ergo_merge_items_128");
+         m.f_bucket_items_32_64_128 = try m.exl3_ex.mod.function("ergo_bucket_items_32_64_128");
+         m.f_prompt_up_k4_fp8 = try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k4_fp8_bm128");
+-        m.f_prompt_up_k6_fp8 = try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k6_fp8_bm128");
+-        m.f_prompt_up_k6_fp8_half = try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k6_fp8_bm128_half");
+-        m.f_prompt_up_k6_fp8_bm32 = try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k6_fp8_bm32");
+-        m.f_prompt_up_k6_fp8_bm64 = try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k6_fp8_bm64");
+-        m.f_prompt_dn_k6_fp8 = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_e5m2_bf16");
+-        m.f_prompt_dn_k6_fp8_bm64_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm64_bf16_dyn");
+-        m.f_prompt_dn_k6_fp8_bm64_tp4q = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_bf16");
+-        m.f_prompt_dn_k6_fp8_bm64_tp4q_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_dyn_bf16");
+-        m.f_prompt_dn_k6_fp8_bm128 = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_bf16");
+-        m.f_prompt_dn_k6_fp8_bm128_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_bf16_dyn");
+-        m.f_prompt_dn_k6_fp8_bm128_tp4q = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_bf16");
+-        m.f_prompt_dn_k6_fp8_bm128_tp4q_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_dyn_bf16");
++        m.f_prompt_up_k6_fp8 = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_prompt_up_k5_fp8_bm128" else "ergo_exl3_prompt_up_k6_fp8_bm128");
++        m.f_prompt_up_k6_fp8_half = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_prompt_up_k5_fp8_bm128_half" else "ergo_exl3_prompt_up_k6_fp8_bm128_half");
++        m.f_prompt_up_k6_fp8_bm32 = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_prompt_up_k5_fp8_bm32" else "ergo_exl3_prompt_up_k6_fp8_bm32");
++        m.f_prompt_up_k6_fp8_bm64 = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_prompt_up_k5_fp8_bm64" else "ergo_exl3_prompt_up_k6_fp8_bm64");
++        m.f_prompt_dn_k6_fp8 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_e5m2_bf16" else "ergo_exl3_prompt_down_k6_fp8_e5m2_bf16");
++        m.f_prompt_dn_k6_fp8_bm64_dyn = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_bm64_bf16_dyn" else "ergo_exl3_prompt_down_k6_fp8_bm64_bf16_dyn");
++        m.f_prompt_dn_k6_fp8_bm64_tp4q = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_bm64_tp4q_bf16" else "ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_bf16");
++        m.f_prompt_dn_k6_fp8_bm64_tp4q_dyn = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_bm64_tp4q_dyn_bf16" else "ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_dyn_bf16");
++        m.f_prompt_dn_k6_fp8_bm128 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_bm128_bf16" else "ergo_exl3_prompt_down_k6_fp8_bm128_bf16");
++        m.f_prompt_dn_k6_fp8_bm128_dyn = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_bm128_bf16_dyn" else "ergo_exl3_prompt_down_k6_fp8_bm128_bf16_dyn");
++        m.f_prompt_dn_k6_fp8_bm128_tp4q = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_bm128_tp4q_bf16" else "ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_bf16");
++        m.f_prompt_dn_k6_fp8_bm128_tp4q_dyn = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_down_k5_fp8_bm128_tp4q_dyn_bf16" else "ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_dyn_bf16");
+         m.f_wait_flag_u32 = try m.exl3_ex.mod.function("ergo_wait_flag_u32");
+         m.f_partition_2phase = try m.exl3_ex.mod.function("ergo_partition_items_2phase");
+         m.f_partition_2phase_128 = try m.exl3_ex.mod.function("ergo_partition_items_2phase_128");
+@@ -634,36 +644,36 @@ pub const Model = struct {
+         m.f_partition_dyn_128_split = try m.exl3_ex.mod.function("ergo_partition_items_dyn_128_split");
+         m.f_exl3_r1_k4 = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_k4");
+         m.f_exl3_r1_up_k4_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_up_k4_fused");
+-        m.f_exl3_r1_up_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_up_k6_fused");
+-        m.f_exl3_r1_dn_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_dn_k6_fused");
++        m.f_exl3_r1_up_k6_fused = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_decode_r1_up_k5_fused" else "ergo_exl3_decode_r1_up_k6_fused");
++        m.f_exl3_r1_dn_k6_fused = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_decode_r1_dn_k5_fused" else "ergo_exl3_decode_r1_dn_k6_fused");
+         m.f_exl3_grp_k4 = try m.exl3_ex.mod.function("ergo_exl3_grouped_k4");
+-        m.f_exl3_grp_k6 = try m.exl3_ex.mod.function("ergo_exl3_grouped_k6");
++        m.f_exl3_grp_k6 = try m.exl3_ex.mod.function(if (up_k5 or dn_k5) "ergo_exl3_grouped_k5" else "ergo_exl3_grouped_k6");
+         m.f_exl3_grp_up_k4_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k4_fused");
+-        m.f_exl3_grp_up_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k6_fused");
+-        m.f_exl3_grp_up_k6_s4_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k6_s4_fused");
+-        m.f_exl3_grp_up_k6_w4_s4_sk3 = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k6_w4_s4_sk3");
+-        m.f_exl3_grp_dn_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_dn_k6_fused");
+-        m.f_exl3_grp_dn_k6_s4_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_dn_k6_s4_fused");
+-        m.f_exl3_grp_dn_k6_wk4wn2_s4 = try m.exl3_ex.mod.function("ergo_exl3_grouped_dn_k6_wk4wn2_s4");
++        m.f_exl3_grp_up_k6_fused = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_grouped_up_k5_fused" else "ergo_exl3_grouped_up_k6_fused");
++        m.f_exl3_grp_up_k6_s4_fused = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_grouped_up_k5_s4_fused" else "ergo_exl3_grouped_up_k6_s4_fused");
++        m.f_exl3_grp_up_k6_w4_s4_sk3 = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_grouped_up_k5_w4_s4_sk3" else "ergo_exl3_grouped_up_k6_w4_s4_sk3");
++        m.f_exl3_grp_dn_k6_fused = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grouped_dn_k5_fused" else "ergo_exl3_grouped_dn_k6_fused");
++        m.f_exl3_grp_dn_k6_s4_fused = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grouped_dn_k5_s4_fused" else "ergo_exl3_grouped_dn_k6_s4_fused");
++        m.f_exl3_grp_dn_k6_wk4wn2_s4 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grouped_dn_k5_wk4wn2_s4" else "ergo_exl3_grouped_dn_k6_wk4wn2_s4");
+         m.f_exl3_grp_up_k4_plan_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k4_plan_fused");
+-        m.f_exl3_grp_up_k6_plan_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k6_plan_fused");
+-        m.f_exl3_grp_dn_k6_plan_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_dn_k6_plan_fused");
++        m.f_exl3_grp_up_k6_plan_fused = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_grouped_up_k5_plan_fused" else "ergo_exl3_grouped_up_k6_plan_fused");
++        m.f_exl3_grp_dn_k6_plan_fused = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grouped_dn_k5_plan_fused" else "ergo_exl3_grouped_dn_k6_plan_fused");
+         m.f_exl3_grp_up_k4_plan32_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k4_plan32_fused");
+-        m.f_exl3_grp_up_k6_plan32_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_up_k6_plan32_fused");
+-        m.f_exl3_grp_dn_k6_plan32_fused = try m.exl3_ex.mod.function("ergo_exl3_grouped_dn_k6_plan32_fused");
+-        m.f_exl3_r1_dn_k6_hs_sk4 = try m.exl3_ex.mod.function("ergo_exl3_r1_dn_k6_hs_w4_s4_sk4");
+-        m.f_exl3_r1_up_k6_sk2 = try m.exl3_ex.mod.function("ergo_exl3_r1_up_k6_w4_s4_sk2");
+-        m.f_exl3_grp_up_k6_wk4wn2 = try m.exl3_ex.mod.function("ergo_exl3_grp_up_k6_wk4wn2_s4");
+-        m.f_exl3_grp_dn_k6_hs_wk4wn2 = try m.exl3_ex.mod.function("ergo_exl3_grp_dn_k6_hs_wk4wn2_s4");
+-        m.f_exl3_grp_dn_k6_hs_sk2 = try m.exl3_ex.mod.function("ergo_exl3_grp_dn_k6_hs_w4_s4_sk2");
+-        m.f_exl3_grp_dn_k6_hs_w8 = try m.exl3_ex.mod.function("ergo_exl3_grp_dn_k6_hs_w8_s4");
+-        m.f_exl3_grp_dn_k6_hs_plan16 = try m.exl3_ex.mod.function("ergo_exl3_grp_dn_k6_hs_plan16");
+-        m.f_prompt_dn_k6_fp8_bm64_hs = try m.exl3_ex.mod.function("ergo_exl3_prompt_dn_k6_fp8_bm64_hs");
+-        m.f_prompt_dn_k6_fp8_bm64_hs_half = try m.exl3_ex.mod.function("ergo_exl3_prompt_dn_k6_fp8_bm64_hs_half");
+-        m.f_prompt_dn_k6_fp8_bm32_hs = try m.exl3_ex.mod.function("ergo_exl3_prompt_dn_k6_fp8_bm32_hs");
+-        m.f_prompt_dn_k6_fp8_bm64_hs_bn128 = try m.exl3_ex.mod.function("ergo_exl3_prompt_dn_k6_fp8_bm64_hs_bn128");
+-        m.f_prompt_dn_k6_fp8_bm128_hs = try m.exl3_ex.mod.function("ergo_exl3_prompt_dn_k6_fp8_bm128_hs");
+-        m.f_prompt_dn_k6_fp8_bm128_hs_half = try m.exl3_ex.mod.function("ergo_exl3_prompt_dn_k6_fp8_bm128_hs_half");
++        m.f_exl3_grp_up_k6_plan32_fused = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_grouped_up_k5_plan32_fused" else "ergo_exl3_grouped_up_k6_plan32_fused");
++        m.f_exl3_grp_dn_k6_plan32_fused = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grouped_dn_k5_plan32_fused" else "ergo_exl3_grouped_dn_k6_plan32_fused");
++        m.f_exl3_r1_dn_k6_hs_sk4 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_r1_dn_k5_hs_w4_s4_sk4" else "ergo_exl3_r1_dn_k6_hs_w4_s4_sk4");
++        m.f_exl3_r1_up_k6_sk2 = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_r1_up_k5_w4_s4_sk2" else "ergo_exl3_r1_up_k6_w4_s4_sk2");
++        m.f_exl3_grp_up_k6_wk4wn2 = try m.exl3_ex.mod.function(if (up_k5) "ergo_exl3_grp_up_k5_wk4wn2_s4" else "ergo_exl3_grp_up_k6_wk4wn2_s4");
++        m.f_exl3_grp_dn_k6_hs_wk4wn2 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grp_dn_k5_hs_wk4wn2_s4" else "ergo_exl3_grp_dn_k6_hs_wk4wn2_s4");
++        m.f_exl3_grp_dn_k6_hs_sk2 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grp_dn_k5_hs_w4_s4_sk2" else "ergo_exl3_grp_dn_k6_hs_w4_s4_sk2");
++        m.f_exl3_grp_dn_k6_hs_w8 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grp_dn_k5_hs_w8_s4" else "ergo_exl3_grp_dn_k6_hs_w8_s4");
++        m.f_exl3_grp_dn_k6_hs_plan16 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_grp_dn_k5_hs_plan16" else "ergo_exl3_grp_dn_k6_hs_plan16");
++        m.f_prompt_dn_k6_fp8_bm64_hs = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_dn_k5_fp8_bm64_hs" else "ergo_exl3_prompt_dn_k6_fp8_bm64_hs");
++        m.f_prompt_dn_k6_fp8_bm64_hs_half = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_dn_k5_fp8_bm64_hs_half" else "ergo_exl3_prompt_dn_k6_fp8_bm64_hs_half");
++        m.f_prompt_dn_k6_fp8_bm32_hs = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_dn_k5_fp8_bm32_hs" else "ergo_exl3_prompt_dn_k6_fp8_bm32_hs");
++        m.f_prompt_dn_k6_fp8_bm64_hs_bn128 = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_dn_k5_fp8_bm64_hs_bn128" else "ergo_exl3_prompt_dn_k6_fp8_bm64_hs_bn128");
++        m.f_prompt_dn_k6_fp8_bm128_hs = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_dn_k5_fp8_bm128_hs" else "ergo_exl3_prompt_dn_k6_fp8_bm128_hs");
++        m.f_prompt_dn_k6_fp8_bm128_hs_half = try m.exl3_ex.mod.function(if (dn_k5) "ergo_exl3_prompt_dn_k5_fp8_bm128_hs_half" else "ergo_exl3_prompt_dn_k6_fp8_bm128_hs_half");
+         m.f_exl3_group_64 = try m.exl3_ex.mod.function("ergo_exl3_group_64");
+         m.f_exl3_rot_in_fp16_1r = try m.exl3_ex.mod.function("ergo_exl3_rot_in_fp16_1r");
+         m.f_exl3_rot_in_fp16_par2 = try m.exl3_ex.mod.function("ergo_exl3_rot_in_fp16_par2");
+@@ -930,7 +940,7 @@ pub const Model = struct {
+         for (w.layers) |L| {
+             if (L.is_moe) {
+                 if (!L.experts.shared_in) all_shared_in = false;
+-                if ((L.experts.uniform_up_k2 != 4 and L.experts.uniform_up_k2 != 6) or L.experts.uniform_dn_k2 != 6) all_fast_spec = false;
++                if ((L.experts.uniform_up_k2 != 4 and L.experts.uniform_up_k2 != 5 and L.experts.uniform_up_k2 != 6) or (L.experts.uniform_dn_k2 != 5 and L.experts.uniform_dn_k2 != 6)) all_fast_spec = false;
+             }
+         }
+         const P_dec = PROMPT_THRESH * cfg.top_k;
+@@ -2323,14 +2333,16 @@ pub const Model = struct {
+             const next_norm = if (li + 1 < cfg.num_layers) m.w.layers[li + 1].attention_norm else m.w.norm;
+             const up_idx: ?usize = switch (L.experts.uniform_up_k2) {
+                 4 => 0,
+-                6 => 1,
+-                8 => 2,
++                5 => 1,
++                6 => 2,
++                8 => 3,
+                 else => null,
+             };
+             const dn_idx: ?usize = switch (L.experts.uniform_dn_k2) {
+                 4 => 0,
+-                6 => 1,
+-                8 => 2,
++                5 => 1,
++                6 => 2,
++                8 => 3,
+                 else => null,
+             };
+ 
+@@ -2537,8 +2549,8 @@ pub const Model = struct {
+                     if (!m.prefill_fused_s8 or li + 1 >= cfg.num_layers) break :blk false;
+                     const nL = m.w.layers[li + 1];
+                     if (!nL.is_moe) break :blk false;
+-                    const n_up_ok = (nL.experts.uniform_up_k2 == 4 or nL.experts.uniform_up_k2 == 6 or nL.experts.uniform_up_k2 == 8);
+-                    const n_dn_ok = (nL.experts.uniform_dn_k2 == 4 or nL.experts.uniform_dn_k2 == 6 or nL.experts.uniform_dn_k2 == 8);
++                    const n_up_ok = (nL.experts.uniform_up_k2 == 4 or nL.experts.uniform_up_k2 == 5 or nL.experts.uniform_up_k2 == 6 or nL.experts.uniform_up_k2 == 8);
++                    const n_dn_ok = (nL.experts.uniform_dn_k2 == 4 or nL.experts.uniform_dn_k2 == 5 or nL.experts.uniform_dn_k2 == 6 or nL.experts.uniform_dn_k2 == 8);
+                     if (!n_up_ok or !n_dn_ok) break :blk false;
+                     break :blk m.canPrefillW8A8(nL.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
+                         m.canPrefillW8A8(nL.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024);
+@@ -2594,9 +2606,9 @@ pub const Model = struct {
+             //   Auto-gated to rows > 1536 (smaller prompts use Unsplit Dyn to read 1.25 GiB EXL3 weights once instead of twice).
+             //   Direct quarter-transposed ex_dn (TP4_QUARTER) + zero-copy in-place ncclReduceScatter on m.b.ey[4, m0/m1, 2, H].
+             //   Split-Attn/Split-wo (MB0a/MB0b, MB1a/MB1b) hides ALL AR(wo) stalls; AR(sh) queued right after Sh(MB0b/MB1b) before MoE!
+-            const pp_min_rows: usize = if (m.tp4_pp_min_rows > 0) m.tp4_pp_min_rows else (if (L.experts.uniform_up_k2 == 6) @as(usize, 2048) else @as(usize, 1536));
++            const pp_min_rows: usize = if (m.tp4_pp_min_rows > 0) m.tp4_pp_min_rows else (if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6)) @as(usize, 2048) else @as(usize, 1536));
+             const use_tp4_pingpong = can_mb_pipe and rows > pp_min_rows and m1 > 0 and v.moe_tp4 and !m.tp4_prefill_roce_rs and m.tp4_pingpong and
+-                L.is_moe and (L.experts.uniform_up_k2 == 4 or L.experts.uniform_up_k2 == 6) and L.experts.uniform_dn_k2 == 6 and
++                L.is_moe and (L.experts.uniform_up_k2 == 4 or L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and (L.experts.uniform_dn_k2 == 5 or L.experts.uniform_dn_k2 == 6) and
+                 m.prefill_fp8_exl3 and m.prefill_fused_s8 and
+                 m.canPrefillW8A8(L.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
+                 m.canPrefillW8A8(L.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024) and
+@@ -3468,7 +3480,7 @@ pub const Model = struct {
+                         a.add(ci(H));
+                         a.add(ci(I));
+                         a.add(ci(pp_xdiv));
+-                        const f_up_fp8 = if (L.experts.uniform_up_k2 == 6) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
++                        const f_up_fp8 = if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6)) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
+                         try cuda.launch.launch(f_up_fp8, .{ .grid = .{ .x = u(I / 128), .y = u(items0_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                     }
+                     if (do_prof) try pev[4].record(s);
+@@ -4367,7 +4379,7 @@ pub const Model = struct {
+                         a.add(ci(H));
+                         a.add(ci(I));
+                         a.add(ci(pp_xdiv));
+-                        const f_up_fp8 = if (L.experts.uniform_up_k2 == 6) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
++                        const f_up_fp8 = if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6)) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
+                         try cuda.launch.launch(f_up_fp8, .{ .grid = .{ .x = u(I / 128), .y = u(items1_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                     }
+                     if (do_prof) try pev[7].record(s);
+@@ -4438,8 +4450,8 @@ pub const Model = struct {
+                     if (!m.prefill_fused_s8 or li + 1 >= cfg.num_layers) break :blk false;
+                     const nL = m.w.layers[li + 1];
+                     if (!nL.is_moe) break :blk false;
+-                    const n_up_ok = (nL.experts.uniform_up_k2 == 4 or nL.experts.uniform_up_k2 == 6 or nL.experts.uniform_up_k2 == 8);
+-                    const n_dn_ok = (nL.experts.uniform_dn_k2 == 4 or nL.experts.uniform_dn_k2 == 6 or nL.experts.uniform_dn_k2 == 8);
++                    const n_up_ok = (nL.experts.uniform_up_k2 == 4 or nL.experts.uniform_up_k2 == 5 or nL.experts.uniform_up_k2 == 6 or nL.experts.uniform_up_k2 == 8);
++                    const n_dn_ok = (nL.experts.uniform_dn_k2 == 4 or nL.experts.uniform_dn_k2 == 5 or nL.experts.uniform_dn_k2 == 6 or nL.experts.uniform_dn_k2 == 8);
+                     if (!n_up_ok or !n_dn_ok) break :blk false;
+                     break :blk m.canPrefillW8A8(nL.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
+                         m.canPrefillW8A8(nL.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024);
+@@ -4634,7 +4646,7 @@ pub const Model = struct {
+             if (can_mb_pipe and m1 > 0 and L.is_moe and up_idx != null and dn_idx != null) {
+                 const pslot = prefill_slot.?;
+                 const win: usize = if (L.is_local) cfg.local_window else 0;
+-                const use_fp8_exl3 = m.prefill_fp8_exl3 and (L.experts.uniform_up_k2 == 4 or L.experts.uniform_up_k2 == 6) and L.experts.uniform_dn_k2 == 6;
++                const use_fp8_exl3 = m.prefill_fp8_exl3 and (L.experts.uniform_up_k2 == 4 or L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and (L.experts.uniform_dn_k2 == 5 or L.experts.uniform_dn_k2 == 6);
+                 const use_hs_dyn = m.w.tp4_hstripe and m.w.world == 4 and use_fp8_exl3;
+                 const use_tp4_dyn_exdn = !use_hs_dyn and v.moe_tp4 and !m.tp4_prefill_roce_rs and m.prefill_2phase and m.prefill_dyn_exdn and use_fp8_exl3 and rows >= 240;
+                 const use_rowq_dyn = use_tp4_dyn_exdn and m.tp4_rowq_ffn and m.w.world == 4 and (m0 + m1_pad <= MAX_ROWS);
+@@ -5093,7 +5105,7 @@ pub const Model = struct {
+ 
+                 // Finish red_a(MB0) [+ fused rot_in(MB0) (FP8 when prefill_fp8_exl3) + fused s8 quant(MB0)] + Shared(MB0) + Router(MB0) on s (overlaps with allReduce(wo MB1)!)
+                 try s.wait(m.ev_ar_done);
+-                const use_hs_dyn_split = use_hs_dyn and !use_mb1_split and rows >= 1024 and L.experts.uniform_up_k2 == 6 and I == 1024;
++                const use_hs_dyn_split = use_hs_dyn and !use_mb1_split and rows >= 1024 and (L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and I == 1024;
+                 const sh_fused_s8 = w8a8_sh_up and m.prefill_fused_s8 and !use_hs_dyn_split;
+                 const xu_sc_ptr = if (L.experts.shared_in) (m.b.xu + MAX_ROWS * H) else (m.b.xu + MAX_ROWS * top_k * H);
+                 const sh_xq_b0 = (m0_pad * H + 255) & ~@as(usize, 255);
+@@ -5616,7 +5628,7 @@ pub const Model = struct {
+                 const items128_ptr = m.p_plan.rank;
+                 const cnt128_ptr = items128_ptr + it128_stride;
+                 if (do_prof) try pev[6].record(s);
+-                const use_hs_dyn_bkt = use_fp8_exl3 and use_hs_dyn and !use_hs_dyn_split and rows < 1024 and L.experts.uniform_up_k2 == 6;
++                const use_hs_dyn_bkt = use_fp8_exl3 and use_hs_dyn and !use_hs_dyn_split and rows < 1024 and (L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6);
+                 if (use_fp8_exl3) {
+                     if (use_hs_dyn_bkt) {
+                         const b_dyn = try m.launchHsBucketPlan(s, P);
+@@ -5691,7 +5703,7 @@ pub const Model = struct {
+                             a.add(ci(H));
+                             a.add(ci(I));
+                             a.add(ci(xdiv));
+-                            const f_up_fp8 = if (L.experts.uniform_up_k2 == 6) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
++                            const f_up_fp8 = if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6)) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
+                             try cuda.launch.launch(f_up_fp8, .{ .grid = .{ .x = u(I / 128), .y = u(items_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                         }
+                     }
+@@ -6132,8 +6144,8 @@ pub const Model = struct {
+                     if (!m.prefill_fused_s8 or li + 1 >= cfg.num_layers) break :blk false;
+                     const nL = m.w.layers[li + 1];
+                     if (!nL.is_moe) break :blk false;
+-                    const n_up_ok = (nL.experts.uniform_up_k2 == 4 or nL.experts.uniform_up_k2 == 6 or nL.experts.uniform_up_k2 == 8);
+-                    const n_dn_ok = (nL.experts.uniform_dn_k2 == 4 or nL.experts.uniform_dn_k2 == 6 or nL.experts.uniform_dn_k2 == 8);
++                    const n_up_ok = (nL.experts.uniform_up_k2 == 4 or nL.experts.uniform_up_k2 == 5 or nL.experts.uniform_up_k2 == 6 or nL.experts.uniform_up_k2 == 8);
++                    const n_dn_ok = (nL.experts.uniform_dn_k2 == 4 or nL.experts.uniform_dn_k2 == 5 or nL.experts.uniform_dn_k2 == 6 or nL.experts.uniform_dn_k2 == 8);
+                     if (!n_up_ok or !n_dn_ok) break :blk false;
+                     break :blk m.canPrefillW8A8(nL.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
+                         m.canPrefillW8A8(nL.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024);
+@@ -6564,7 +6576,7 @@ pub const Model = struct {
+ 
+             // 2d. wo -> BF16 partial -> collective -> post_attention_norm + precomputed spherical residual + ffn_norm [+ fused EXL3 rot_in!]
+             const fast_prompt = rows >= PROMPT_THRESH and up_idx != null and dn_idx != null;
+-            const fast_spec = (L.experts.uniform_up_k2 == 4 or L.experts.uniform_up_k2 == 6) and L.experts.uniform_dn_k2 == 6;
++            const fast_spec = (L.experts.uniform_up_k2 == 4 or L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and (L.experts.uniform_dn_k2 == 5 or L.experts.uniform_dn_k2 == 6);
+             const fuse_rot_in = L.is_moe and L.experts.shared_in and (fast_prompt or fast_spec);
+             const use_fp8_exl3_nonpipe = prefill_slot != null and m.prefill_fp8_exl3 and fast_prompt and fast_spec and m.w.world > 1 and
+                 (m.w.tp4_hstripe or (rows >= 128 and rows * H * 2 > m.roce_max_bytes));
+@@ -6831,7 +6843,7 @@ pub const Model = struct {
+                         const it128_stride = (items_64 * 3 * 4 + 255) & ~@as(usize, 255);
+                         const items128_ptr = m.p_plan.rank;
+                         const cnt128_ptr = items128_ptr + it128_stride;
+-                        const use_hs_np_bkt = use_hs_np and rows < 1024 and L.experts.uniform_up_k2 == 6;
++                        const use_hs_np_bkt = use_hs_np and rows < 1024 and (L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6);
+                         if (use_hs_np_bkt) {
+                             const b_np = try m.launchHsBucketPlan(s, P);
+                             try m.launchHsUpK6Bucketed(s, b_np, m.b.xu, xu_sc_nonpipe, L.experts.up_ptrs, L.experts.svh_up, L.experts.suh_dn, m.b.xd + m.w.rank * P * I, H, I, xdiv);
+@@ -6858,7 +6870,7 @@ pub const Model = struct {
+                                 a.add(ci(H));
+                                 a.add(ci(I));
+                                 a.add(ci(xdiv));
+-                                const f_up_fp8 = if (L.experts.uniform_up_k2 == 6) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
++                                const f_up_fp8 = if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6)) m.f_prompt_up_k6_fp8 else m.f_prompt_up_k4_fp8;
+                                 try cuda.launch.launch(f_up_fp8, .{ .grid = .{ .x = u(I / 128), .y = u(items_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                         }
+@@ -7061,7 +7073,7 @@ pub const Model = struct {
+                         const h_loc_dec: usize = H / 4;
+                         if (rows == 1) {
+                             // Fused C=1 up_k{4,6} (R38: K2=6 Split-K=2 W=4 STAGES=4 4 CTAs/SM) + fused down_proj (K2=6 -> BF16 ey!)
+-                            if (L.experts.uniform_up_k2 == 6 and (H & 127) == 0) {
++                            if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and (H & 127) == 0) {
+                                 var a: Args = .{};
+                                 a.add(m.b.xu);
+                                 a.add(L.experts.up_ptrs);
+@@ -7090,7 +7102,7 @@ pub const Model = struct {
+                                 a.add(ci(H));
+                                 a.add(ci(I));
+                                 a.add(ci(xdiv));
+-                                const f_r1_up = if (L.experts.uniform_up_k2 == 6) m.f_exl3_r1_up_k6_fused else m.f_exl3_r1_up_k4_fused;
++                                const f_r1_up = if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6)) m.f_exl3_r1_up_k6_fused else m.f_exl3_r1_up_k4_fused;
+                                 try cuda.launch.launch(f_r1_up, .{ .grid = .{ .x = u(I / 128), .y = u(maxu), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                             if (do_prof) try pev[7].record(s);
+@@ -7133,7 +7145,7 @@ pub const Model = struct {
+                             // Wide-decode compact p_plan consumption: SWAP_XY=true on up_k{4,6}, WK=4 3 blk/SM on dn_k6!
+                             const tile_w: usize = if (use_plan32) 32 else 16;
+                             const items_pl = maxu + (P - maxu) / tile_w;
+-                            const f_up_pl = if (L.experts.uniform_up_k2 == 6)
++                            const f_up_pl = if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6))
+                                 (if (use_plan32) m.f_exl3_grp_up_k6_plan32_fused else m.f_exl3_grp_up_k6_plan_fused)
+                             else
+                                 (if (use_plan32) m.f_exl3_grp_up_k4_plan32_fused else m.f_exl3_grp_up_k4_plan_fused);
+@@ -7186,7 +7198,7 @@ pub const Model = struct {
+                         } else {
+                             // Fused multi-row (rows=2..16) K2=4/6 up (R36: compact p-indexed L2-resident Split-K sk3 <= 1.5 MiB!) + K2=6 down
+                             {
+-                                const use_up_k6_sk = m.up_k6_sk and L.experts.uniform_up_k2 == 6 and rows >= 2 and rows <= m.up_k6_sk_max and mt == 1 and maxu <= 128 and I == 1024 and (H & 63) == 0 and (MAX_ROWS * top_k * H * 2) >= 48 * 1024 * 1024;
++                                const use_up_k6_sk = m.up_k6_sk and (L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and rows >= 2 and rows <= m.up_k6_sk_max and mt == 1 and maxu <= 128 and I == 1024 and (H & 63) == 0 and (MAX_ROWS * top_k * H * 2) >= 48 * 1024 * 1024;
+                                 if (use_up_k6_sk) {
+                                     var a: Args = .{};
+                                     a.add(m.b.xu);
+@@ -7220,7 +7232,7 @@ pub const Model = struct {
+                                     a.add(ci(rows));
+                                     a.add(ci(top_k));
+                                     a.add(ci(xdiv));
+-                                    const f_grp_up = if (L.experts.uniform_up_k2 == 6)
++                                    const f_grp_up = if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6))
+                                         (if (I == 1024 and (H & 63) == 0) m.f_exl3_grp_up_k6_wk4wn2 else m.f_exl3_grp_up_k6_s4_fused)
+                                     else
+                                         m.f_exl3_grp_up_k4_fused;

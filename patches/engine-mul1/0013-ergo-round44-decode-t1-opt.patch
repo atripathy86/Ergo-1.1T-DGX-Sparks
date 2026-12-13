@@ -1,0 +1,656 @@
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index bd5f3420..4d223ad6 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -21,6 +21,7 @@ pub const Model = struct {
+     draft_kv: ?DraftKv = null,
+     fixed_draft_block: bool = false, // a positive draft depth runs one fixed block pass
+     learn_row_costs: bool = false, // shared_costs came from another machine: learn what a row costs here
++    learn_verify_slope: bool = false, // R44: learn per-S live verify residual slope (verify_ms - table_S) / (rows - S)
+     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
+     limit_shared_drafts: bool = false, // retain the cost rule's depth cap before reserving shared rows
+     root_copies: bool = false, // verified context copies precede head drafts and skip their proposal pass
+@@ -53,6 +54,7 @@ pub const Model = struct {
+     batch_rows: u32 = 0, // a shared forward's rows at most (0: 32)
+     max_streams: u32 = 0, // a shared forward's streams at most (0: 32)
+     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
++    shared_costs_by_streams: [5][]const Cost = @splat(&.{}), // optional per-active-stream (S=2..4) shared forward curves
+     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
+     granted_depth: bool = false, // with draft_probabilities: every stream drafts its last grant plus a slack
+     draft_slack: u32 = 0, // drafts past a stream's last grant, short or not (0: the Constants' own)
+@@ -115,6 +117,8 @@ pub const Config = struct {
+     depth_prior: []f64,
+     family_costs: Table,
+     shared_costs: Table,
++    shared_costs_by_s: [5]Table = @splat(.{}),
++    learn_verify_slope: bool = false,
+     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
+     mtp_step_ms: f64,
+     draft_step_ms: f64 = 0, // Model.draft_step_ms
+@@ -159,6 +163,11 @@ pub const Config = struct {
+         }
+         const depth_prior = try gpa.dupe(f64, prior);
+         errdefer gpa.free(depth_prior);
++        var shared_costs_by_s: [5]Table = @splat(.{});
++        errdefer for (&shared_costs_by_s) |*t| t.deinit(gpa);
++        for (m.shared_costs_by_streams, 0..) |tbl, si| {
++            if (tbl.len > 0) shared_costs_by_s[si] = try alloc.extendCosts(gpa, tbl, batch_rows);
++        }
+         return .{
+             .draft_kv = m.draft_kv,
+             .allocate_shared_drafts = m.allocate_shared_drafts,
+@@ -195,6 +204,8 @@ pub const Config = struct {
+             .depth_prior = depth_prior,
+             .family_costs = family_costs,
+             .shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows),
++            .shared_costs_by_s = shared_costs_by_s,
++            .learn_verify_slope = m.learn_verify_slope,
+             .lane_costs = try alloc.extendCosts(gpa, m.lane_costs, 64),
+             .mtp_step_ms = m.mtp_step_ms,
+             .k = .{
+@@ -215,10 +226,18 @@ pub const Config = struct {
+         };
+     }
+ 
++    pub fn sharedCostsFor(c: *const Config, streams: usize) *const Table {
++        if (streams < c.shared_costs_by_s.len and !c.shared_costs_by_s[streams].empty()) {
++            return &c.shared_costs_by_s[streams];
++        }
++        return &c.shared_costs;
++    }
++
+     pub fn deinit(c: *Config, gpa: Allocator) void {
+         gpa.free(c.depth_prior);
+         c.family_costs.deinit(gpa);
+         c.shared_costs.deinit(gpa);
++        for (&c.shared_costs_by_s) |*t| t.deinit(gpa);
+         c.lane_costs.deinit(gpa);
+     }
+ };
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 4c132ef8..fc57c584 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -52,6 +52,19 @@ pub const Probe = struct {
+ /// A shared round's time past its forward: `ms` without its head steps, `head` the steps' modeled time.
+ pub const Overhead = struct { streams: u32, ms: f64, head: f64 = 0.0 };
+ 
++/// R44: Exponentially-weighted 2-parameter centered-Ridge RLS for live verify residual:
++/// verify_ms - table_S(rows) ~ beta_S + alpha_S * (rows - S).
++/// Separating intercept beta_S (absorbed by observeOverheadCtx) from marginal excess slope alpha_S
++/// prevents narrow-width intercept leakage while tracking live multi-stream MoE routing slope accurately.
++pub const VerifyAffine = struct {
++    sw: f64 = 0.0,
++    sx: f64 = 0.0,
++    sxx: f64 = 0.0,
++    sy: f64 = 0.0,
++    sxy: f64 = 0.0,
++    beta: f64 = 0.0,
++};
++
+ pub const Rule = struct {
+     pub const copyRows = @import("copy_rule.zig").rows;
+     gpa: Allocator,
+@@ -61,6 +74,11 @@ pub const Rule = struct {
+     shared_cap: u32 = 0, // Model.shared_mtp_cap: most a shared round chains a stream; a lone one chains most_drafts (0: off)
+     family_costs: *const Table,
+     shared_costs: *const Table,
++    shared_costs_by_s: ?*const [5]Table = null,
++    learn_verify_slope: bool = false,
++    verify_aff: [5]VerifyAffine = @splat(.{}),
++    verify_slope: [5]f64 = @splat(0.0),
++    verify_slope_n: [5]u32 = @splat(0),
+     mtp_step_ms: f64,
+     draft_step_ms: f64 = 0, // a shared round's draft past a stream's first (budgets price it)
+     plain_guard: bool,
+@@ -84,6 +102,50 @@ pub const Rule = struct {
+ 
+     hold_order: []usize = &.{}, // reused hold ordering, at most batch_rows entries
+ 
++    pub fn sharedCostsFor(r: *const Rule, streams: usize) *const Table {
++        if (r.shared_costs_by_s) |by_s| {
++            if (streams < by_s.len and !by_s[streams].empty()) return &by_s[streams];
++        }
++        return r.shared_costs;
++    }
++
++    /// R44: Observe pure GPU verify_ms on sampled shared rounds to learn live affine routing residual
++    /// (beta_S + alpha_S * (rows - S)) via centered-Ridge exponentially-weighted RLS.
++    pub fn observeVerifySlope(r: *Rule, streams: usize, rows: u64, verify_ms: f64, sampled: bool, long_ctx: bool) void {
++        if (!r.learn_verify_slope or !sampled or long_ctx or streams < 2 or streams >= 5 or rows < streams) return;
++        const table = r.sharedCostsFor(streams).get(@intCast(rows)) orelse return;
++        if (!(verify_ms > 0.0 and std.math.isFinite(verify_ms)) or verify_ms > 2.2 * table) return;
++        const x: f64 = @floatFromInt(rows - streams);
++        const y: f64 = verify_ms - table;
++        const gamma: f64 = 0.985;
++        const la: f64 = 30.0;
++        const st = &r.verify_aff[streams];
++        st.sw = st.sw * gamma + 1.0;
++        st.sx = st.sx * gamma + x;
++        st.sxx = st.sxx * gamma + x * x;
++        st.sy = st.sy * gamma + y;
++        st.sxy = st.sxy * gamma + x * y;
++        const xbar = st.sx / st.sw;
++        const ssxx = @max(0.0, st.sxx - st.sw * xbar * xbar);
++        const cov = st.sxy - xbar * st.sy;
++        const alpha = std.math.clamp(cov / (ssxx + la), -2.0, 5.0);
++        st.beta = (st.sy - alpha * st.sx) / st.sw;
++        r.verify_slope[streams] = alpha;
++        r.verify_slope_n[streams] +|= 1;
++        if ((r.verify_slope_n[streams] == 8 or (r.verify_slope_n[streams] % 100) == 0) and std.c.getenv("TF_ERGO_R44_LOG") != null) {
++            std.log.info("ergo r44_slope: S={d} n={d} beta={d:.1} ms alpha={d:.2} ms/row (last_ver={d:.1} tbl={d:.1} rows={d})", .{
++                streams, r.verify_slope_n[streams], st.beta, alpha, verify_ms, table, rows,
++            });
++        }
++    }
++
++    pub fn verifySlopeMs(r: *const Rule, streams: usize, sampled: bool, long_ctx: bool) f64 {
++        if (!r.learn_verify_slope or !sampled or long_ctx or streams < 2 or streams >= 5) return 0.0;
++        const n = r.verify_slope_n[streams];
++        if (n < 4) return 0.0;
++        return r.verify_slope[streams];
++    }
++
+     pub fn deinit(r: *Rule) void {
+         r.shared_price.deinit(r.gpa);
+         r.gpa.free(r.hold_order);
+@@ -329,7 +391,8 @@ pub const Rule = struct {
+         const fixed = if (paired) |p| p.fixed else r.fixedMs(streams, sampled);
+         var rows: f64 = @floatFromInt(streams);
+         var tokens = rows;
+-        const plain = r.shared_costs.get(@intCast(streams)) orelse return;
++        const sh_tbl = r.sharedCostsFor(streams);
++        const plain = sh_tbl.get(@intCast(streams)) orelse return;
+         const probe_ms = if (probes > 0) holdMs(r.k.hold_costs, probes, deepest) else 0;
+         var best = tokens / (plain + (if (paired) |p| p.plain else fixed) + probe_ms);
+         var keep: usize = 0;
+@@ -337,8 +400,8 @@ pub const Rule = struct {
+             rows += rowsOf(whos[i]);
+             tokens += try r.gainOf(whos[i]);
+             deepest = @max(deepest, out[i]);
+-            const verify = r.shared_costs.get(@intFromFloat(@ceil(rows))) orelse break;
+-            const extra = (if (paired) |p| p.row else r.row_cost.extraMs(streams, sampled)) * (rows - @as(f64, @floatFromInt(streams)));
++            const verify = sh_tbl.get(@intFromFloat(@ceil(rows))) orelse break;
++            const extra = (if (paired) |p| p.row else (r.row_cost.extraMs(streams, sampled) + r.verifySlopeMs(streams, sampled, false))) * (rows - @as(f64, @floatFromInt(streams)));
+             const now = tokens / (verify + (if (extra < 0) @max(extra, plain - verify) else extra) + fixed + holdMs(r.k.hold_costs, k + probes, deepest));
+             if (now > best) {
+                 best = now;
+@@ -398,13 +461,15 @@ pub const Rule = struct {
+         const ones = try r.gpa.alloc(u32, streams);
+         defer r.gpa.free(ones);
+         @memset(ones, 1);
+-        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = r.row_cost.leastRows(whos.len, sampled) };
++        const sh_tbl = r.sharedCostsFor(streams);
++        const eff_row_ms = r.row_cost.extraMs(whos.len, sampled) + r.verifySlopeMs(whos.len, sampled, false);
++        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = eff_row_ms, .least_rows = r.row_cost.leastRows(whos.len, sampled) };
+         const all_counts = if (paired) |p|
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, if (r.k.fixed_draft_block) p.plain else p.fixed, r.row_cost.capRows(streams, sampled, @max(streams, r.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.row_cost.leastRows(streams, sampled) })
++            try alloc.allocateDrafts(r.gpa, ones, probs, sh_tbl, if (r.k.fixed_draft_block) p.plain else p.fixed, r.row_cost.capRows(streams, sampled, @max(streams, r.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.row_cost.leastRows(streams, sampled) })
+         else if (r.draft_step_ms != 0)
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.overheadMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = head.least_rows })
++            try alloc.allocateDrafts(r.gpa, ones, probs, sh_tbl, r.overheadMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = eff_row_ms, .least_rows = head.least_rows })
+         else
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), head);
++            try alloc.allocateDrafts(r.gpa, ones, probs, sh_tbl, r.fixedMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), head);
+         defer r.gpa.free(all_counts);
+         const counts = all_counts[0..whos.len];
+         if (streams == whos.len) r.probeShared(whos, most, counts);
+@@ -476,7 +541,7 @@ pub const Rule = struct {
+     /// The independent residual uses the same batching policy as next-draft allocation.
+     pub fn observeSharedPrice(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64, plain: bool, calibration: bool) !void {
+         if (streams > 1 and r.plain_guard and r.confidence_floor == null) {
+-            const table = r.shared_costs.get(@intCast(rows));
++            const table = r.sharedCostsFor(streams).get(@intCast(rows));
+             if (table) |forward| try r.shared_price.observeTable(r.gpa, streams, sampled, ms - head_ms, forward);
+             const residual = if (table) |forward| ms - forward - head_ms else std.math.nan(f64);
+             try r.shared_price.observeHead(r.gpa, streams, rows, residual, head_ms, sampled, plain, calibration);
+@@ -549,11 +614,11 @@ pub const Rule = struct {
+     }
+ 
+     pub fn observeOverheadCtx(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64, long_ctx: bool) !void {
+-        const table = if (streams == 1 and !r.family_costs.empty()) r.family_costs else r.shared_costs;
++        const table = if (streams == 1 and !r.family_costs.empty()) r.family_costs else r.sharedCostsFor(streams);
+         const forward = table.get(@intCast(rows)) orelse return;
+         if (!long_ctx and r.k.learn_rows) try r.row_cost.observe(r.gpa, streams, rows, ms - forward - head_ms, sampled);
+         // rows the table underprices are no fixed cost: called fixed, they would make the next draft look cheaper
+-        const row_ms = if (long_ctx) 0.0 else r.row_cost.extraMs(streams, sampled);
++        const row_ms = if (long_ctx) 0.0 else (r.row_cost.extraMs(streams, sampled) + r.verifySlopeMs(streams, sampled, long_ctx));
+         // no fit yet: a wide round's excess may be its rows, and adding it to the overhead draws the next round wider
+         if (!long_ctx and r.k.learn_rows and streams > 1 and row_ms == 0 and rows > streams) return;
+         const paid = alloc.rowTerm(table, true, .{ .row_ms = row_ms }, rows, streams);
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index d7c101aa..9e44034e 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -69,6 +69,8 @@ pub const Engine = struct {
+                 .shared_cap = cfg.shared_mtp_cap,
+                 .family_costs = &cfg.family_costs,
+                 .shared_costs = &cfg.shared_costs,
++                .shared_costs_by_s = &cfg.shared_costs_by_s,
++                .learn_verify_slope = cfg.learn_verify_slope,
+                 .mtp_step_ms = cfg.mtp_step_ms,
+                 .draft_step_ms = cfg.draft_step_ms,
+                 .plain_guard = cfg.plain_guard,
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 2bf78433..64261679 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -64,11 +64,11 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+         any_long = true;
+         break;
+     };
+-    const costs = if (live == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else &e.cfg.shared_costs;
++    const costs = if (live == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else e.cfg.sharedCostsFor(live);
+     const counts = if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(live, sampled) })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, e.rule.overheadMsCtx(@intCast(live), sampled, any_long), e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMs(live, sampled), .least_rows = e.rule.row_cost.leastRows(live, sampled) });
++        try alloc.allocateDrafts(a, fixed, probs, costs, e.rule.overheadMsCtx(@intCast(live), sampled, any_long), e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMs(live, sampled) + e.rule.verifySlopeMs(live, sampled, any_long), .least_rows = e.rule.row_cost.leastRows(live, sampled) });
+     for (heads, out) |i, *budget| {
+         budget.* = if (neural[i]) counts[i] else 0;
+     }
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index a1b54998..0a8aa8db 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -47,7 +47,15 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+         o.* = .{ .sampled = try a.alloc(u32, w.rows()), .drafts = try a.alloc(u32, w.rows() - 1), .rows = if (p.stream.logprobs != null) try a.alloc(LogRow, w.rows()) else &.{} };
+         total += w.rows();
+     }
++    const ver_t0: ?i128 = if (e.cfg.timed and e.cfg.learn_verify_slope)
++        (if (e.clock.vtable.host_ns) |read| read(e.clock.ptr) else null)
++    else
++        null;
+     if (!try @import("outgrown.zig").shared(e.backend, &plans, &windows, &out, &total)) return;
++    const ver_ms: ?f64 = if (ver_t0) |t0|
++        @as(f64, @floatFromInt(e.clock.vtable.host_ns.?(e.clock.ptr) - t0)) / 1e6
++    else
++        null;
+     const outcomes = try a.alloc(Outcome, plans.len);
+     const paths = try a.alloc([]const u32, plans.len);
+     for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
+@@ -111,6 +119,7 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+             any_long = true;
+             break;
+         };
++        if (ver_ms) |vms| e.rule.observeVerifySlope(plans.len, total, vms, sampled, any_long);
+         try e.rule.observeOverheadCtx(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets), any_long);
+     }
+     if (e.backend.round_observer != null) e.backend.observed(paths);
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 4c726460..6cdc2884 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -319,7 +319,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+         try lone_costs.seed(e.gpa, lone_costs.slot(&e.lone_kept, s).*, s);
+     }
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+-    const base_costs = if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else &e.cfg.shared_costs;
++    const base_costs = if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else e.cfg.sharedCostsFor(plans.len);
+     const costs = if (explicit) &untimed else if (live) &own else base_costs;
+     var any_long = false;
+     for (plans) |p| if (p.stream.cache_len > 4096) {
+@@ -331,7 +331,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     const counts = if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
++        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else (e.rule.row_cost.extraMs(plans.len, anySampled(plans)) + e.rule.verifySlopeMs(plans.len, anySampled(plans), any_long)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 56e0f809..2b7f01c0 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -1028,7 +1028,7 @@ pub const Drafter = struct {
+         }
+         for (0..NUM_LAYERS) |li| {
+             const L = dr.layers[li];
+-            try m.runDense(s, dr.h_bf16, L.wqkv, dr.qkv_raw, n, local_q + 2 * local_kv, H, .bf16);
++            try m.runDenseDspark(s, dr.h_bf16, L.wqkv, dr.qkv_raw, n, local_q + 2 * local_kv, H, .bf16);
+             {
+                 var a: Args = .{};
+                 a.add(dr.qkv_raw);
+@@ -1130,7 +1130,7 @@ pub const Drafter = struct {
+                     try cuda.launch.launch(dr.f_silu_mul_fused, .{ .grid = .{ .x = u((n8 + 255) / 256), .y = u(n), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                 }
+             }
+-            try m.runDense(s, dr.mlp_act, L.down, dr.part_bf16, n, H, local_inter, .bf16);
++            try m.runDenseDspark(s, dr.mlp_act, L.down, dr.part_bf16, n, H, local_inter, .bf16);
+             const next_norm = if (li + 1 < NUM_LAYERS) dr.layers[li + 1].in_norm else dr.norm;
+             if (can_fuse_dspark) {
+                 try m.roce_multi.?.sumDsparkResNorm(dr.part_bf16, next_norm, dr.x_res, dr.h_bf16, n, H, RMS_EPS, s.handle);
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index c6bfd2ec..79d5eab2 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -512,6 +512,7 @@ pub const Model = struct {
+     tp4_pack_sh_max_rows: usize = 1,
+     tp4_exl3_opt: bool = true,
+     dspark_fused_silu: bool = true,
++    dspark_c128_m16: bool = true,
+     k5_r1_opt: bool = true,
+     h_stage: ?*anyopaque = null,
+     h_stage_idx: u8 = 0,
+@@ -585,6 +586,7 @@ pub const Model = struct {
+         m.tp4_pack_sh_max_rows = envUsizeDefault("TF_ERGO_TP4_PACK_SH_MAX_ROWS", 1);
+         m.tp4_exl3_opt = envBoolDefault("TF_ERGO_TP4_EXL3_OPT", true);
+         m.dspark_fused_silu = envBoolDefault("TF_ERGO_DSPARK_FUSED_SILU", true);
++        m.dspark_c128_m16 = envBoolDefault("TF_ERGO_DSPARK_C128_M16", true);
+         m.k5_r1_opt = envBoolDefault("TF_ERGO_K5_R1_OPT", true);
+         m.kv5 = envBoolDefault("TF_ERGO_KV5", true);
+         m.q5_qhoist = envBoolDefault("TF_ERGO_Q5_QHOIST", true);
+@@ -1117,6 +1119,23 @@ pub const Model = struct {
+         return m.runDenseActEx(s, x, mat, y, rows, n, k, out, false, true);
+     }
+ 
++    /// R44: Drafter-local dense projection that enables c128_nt4_m16 on M=10..16, k>=4096 (L.wqkv, L.down) without touching target wqkv.
++    pub fn runDenseDspark(m: *Model, s: Stream, x: u64, mat: DenseMat, y: u64, rows: usize, n: usize, k: usize, out: cuda.cublaslt.DataType) !void {
++        if (m.dspark_c128_m16 and m.q8_fast_dec and mat.is_q8 and !mat.is_q8_packed and out == .bf16 and rows >= 10 and rows <= 16 and k >= 4096 and n <= 8192 and (k & 127) == 0) {
++            var a: Args = .{};
++            a.add(x);
++            a.add(mat.ptr);
++            a.add(mat.scale);
++            a.add(y);
++            a.add(ci(rows));
++            a.add(ci(n));
++            a.add(ci(k));
++            try cuda.launch.launch(m.f_q8_tc_c128_nt4_m16_bf16, .{ .grid = .{ .x = u((n + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            return;
++        }
++        return m.runDenseActEx(s, x, mat, y, rows, n, k, out, false, true);
++    }
++
+     // R40/R43: Fused Q8 wgateup + SiLU(gate)*up for DSpark (BF16 M=1..8, W8A8 __dp4a M=9..16, BF16 c128 TC M=17..32; 0 B extra VRAM!)
+     pub fn runDenseSiluMul(m: *Model, s: Stream, x: u64, mat: DenseMat, scratch: u64, y: u64, rows: usize, n_half: usize, k: usize) !void {
+         if (rows <= 8) {
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 752e03cf..8b17e9c2 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -114,6 +114,7 @@ const pure_t_warmup_rule: cuda.sample.Rule = .{
+ 
+ pub const Lanes = struct {
+     gpa: std.mem.Allocator,
++    io: std.Io,
+     e: *Engine,
+     lanes: std.AutoHashMapUnmanaged(*lanes.Stream, Lane) = .empty,
+     free: u32,
+@@ -123,6 +124,26 @@ pub const Lanes = struct {
+     ncosts: usize = 0,
+     shared: [36]lanes.config.Cost = undefined,
+     nshared: usize = 0,
++    shared_s2: [18]lanes.config.Cost = undefined,
++    nshared_s2: usize = 0,
++    shared_s3: [24]lanes.config.Cost = undefined,
++    nshared_s3: usize = 0,
++    shared_s4: [36]lanes.config.Cost = undefined,
++    nshared_s4: usize = 0,
++    shared_per_s: bool = true,
++    verify_slope_ema: bool = true,
++    dspark_cal_pos: u32 = 256,
++    r44_log: bool = false,
++    r44_batches: u64 = 0,
++    r44_s_cnt: [5]u64 = @splat(0),
++    r44_s_rows: [5]u64 = @splat(0),
++    r44_s_ver_ms: [5]f64 = @splat(0.0),
++    r44_s_dr_ms: [5]f64 = @splat(0.0),
++    r44_s_fb_cnt: [5]u64 = @splat(0),
++    r44_bkt_cnt: [7]u64 = @splat(0),
++    r44_bkt_ver_ms: [7]f64 = @splat(0.0),
++    r44_bkt_rows: [7]u64 = @splat(0),
++    r44_last_dr_ms: f64 = 0.0,
+     draft_ms: f64 = 8.0,
+     shared_draft_ms: f64 = 8.0,
+     draft_k_ms: [4][3]f64 = .{
+@@ -291,6 +312,14 @@ pub const Lanes = struct {
+             .batch_rows = fwd.MAX_DECODE_ROWS,
+             .max_streams = @intCast(l.e.model.slots),
+             .shared_costs = l.shared[0..l.nshared],
++            .learn_verify_slope = l.verify_slope_ema,
++            .shared_costs_by_streams = if (l.shared_per_s) .{
++                &.{},
++                &.{},
++                l.shared_s2[0..l.nshared_s2],
++                l.shared_s3[0..l.nshared_s3],
++                l.shared_s4[0..l.nshared_s4],
++            } else @splat(&.{}),
+             .draft_streams = drafting,
+             .first_copy_rows = if (drafting) dspark.BLOCK else 0,
+         };
+@@ -665,17 +694,19 @@ pub const Lanes = struct {
+             var s2_k4_ms: f64 = 0.0;
+             if (e.dr.?.is_causal) {
+                 const ks = [_]usize{ 4, 6, dspark.DRAFTS };
++                const cal_p: u32 = l.dspark_cal_pos;
++                const ds_pos_cal = [4]u32{ cal_p, cal_p, cal_p, cal_p };
+                 for (1..max_s_time + 1) |ns_k| {
+-                    // Interleaved raw unclamped K={4,6,8} timings on matched tokens across S=1..4 (incl. S=3 drain!).
++                    // Interleaved raw unclamped K={4,6,8} timings on matched tokens across S=1..4 at live bucket cal_p (default pos=256)!
+                     for (ks) |bk| {
+-                        for (0..3) |_| try e.draft(ds_toks[0..ns_k], ds_pos64[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
++                        for (0..3) |_| try e.draft(ds_toks[0..ns_k], ds_pos_cal[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
+                     }
+                     var km: [3][9]f64 = undefined;
+                     for (0..9) |i| {
+                         ds_toks[0] = @intCast(2000 + 7919 * i + 131 * ns_k);
+                         for (ks, 0..) |bk, ki| {
+                             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-                            try e.draft(ds_toks[0..ns_k], ds_pos64[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
++                            try e.draft(ds_toks[0..ns_k], ds_pos_cal[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
+                             km[ki][i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+                         }
+                     }
+@@ -690,7 +721,29 @@ pub const Lanes = struct {
+                     } else if (ns_k == 2) {
+                         s2_k4_ms = l.draft_k_ms[1][0];
+                     }
+-                    std.log.info("ergo dspark causal K costs (S{d}, raw): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, l.draft_k_ms[ns_k - 1][0], l.draft_k_ms[ns_k - 1][1], l.draft_k_ms[ns_k - 1][2] });
++                    std.log.info("ergo dspark causal K costs (S{d}, pos={d}, raw): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, cal_p, l.draft_k_ms[ns_k - 1][0], l.draft_k_ms[ns_k - 1][1], l.draft_k_ms[ns_k - 1][2] });
++                }
++                // Reference log at pos=1024 (bucket 2) for S=1, 2, 4 K=4, 8 (already warmed -> 0 extra graphs!)
++                for ([_]usize{ 1, 2, 4 }) |ns_ref| {
++                    if (ns_ref > max_s_time) continue;
++                    var r4: [5]f64 = undefined;
++                    var r8: [5]f64 = undefined;
++                    for (0..2) |_| {
++                        try e.draft(ds_toks[0..ns_ref], ds_pos1k[0..ns_ref], ds_slots[0..ns_ref], null, 4, out_tok[0 .. ns_ref * 4], out_conf[0 .. ns_ref * 4]);
++                        try e.draft(ds_toks[0..ns_ref], ds_pos1k[0..ns_ref], ds_slots[0..ns_ref], null, dspark.DRAFTS, out_tok[0 .. ns_ref * dspark.DRAFTS], out_conf[0 .. ns_ref * dspark.DRAFTS]);
++                    }
++                    for (0..5) |i| {
++                        ds_toks[0] = @intCast(3000 + 7919 * i + 131 * ns_ref);
++                        const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++                        try e.draft(ds_toks[0..ns_ref], ds_pos1k[0..ns_ref], ds_slots[0..ns_ref], null, 4, out_tok[0 .. ns_ref * 4], out_conf[0 .. ns_ref * 4]);
++                        r4[i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++                        const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
++                        try e.draft(ds_toks[0..ns_ref], ds_pos1k[0..ns_ref], ds_slots[0..ns_ref], null, dspark.DRAFTS, out_tok[0 .. ns_ref * dspark.DRAFTS], out_conf[0 .. ns_ref * dspark.DRAFTS]);
++                        r8[i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t1)) / 1e6;
++                    }
++                    std.mem.sort(f64, &r4, {}, std.sort.asc(f64));
++                    std.mem.sort(f64, &r8, {}, std.sort.asc(f64));
++                    std.log.info("ergo dspark causal K ref (S{d}, pos=1024): K4={d:.2} K8={d:.2} ms", .{ ns_ref, r4[2], r8[2] });
+                 }
+             } else {
+                 for (1..max_s_time + 1) |ns| {
+@@ -724,9 +777,13 @@ pub const Lanes = struct {
+         }
+ 
+         l.nshared = 0;
++        l.nshared_s2 = 0;
++        l.nshared_s3 = 0;
++        l.nshared_s4 = 0;
+         const S = e.model.slots;
+         const shared_widths = [_]usize{ 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 36 };
+         var prev_sh: f64 = 0.0;
++        var sh2_ms: f64 = 0.0;
+         for (shared_widths) |n| {
+             if (n > fwd.MAX_DECODE_ROWS or l.nshared >= l.shared.len) continue;
+             // Group contiguous rows per slot (matching verifyFn layout) so block-verify attention reflects real shared steps!
+@@ -744,8 +801,82 @@ pub const Lanes = struct {
+             prev_sh = ms;
+             l.shared[l.nshared] = .{ .width = @intCast(n), .ms = ms };
+             l.nshared += 1;
++            if (n == 2) sh2_ms = measured;
++            if (n >= 4 and S >= 4 and l.nshared_s4 < l.shared_s4.len) {
++                l.shared_s4[l.nshared_s4] = .{ .width = @intCast(n), .ms = ms };
++                l.nshared_s4 += 1;
++            }
+         }
+         smoothConcaveMonotone(l.shared[0..l.nshared]);
++        if (l.nshared_s4 >= 3) smoothConcaveMonotone(l.shared_s4[0..l.nshared_s4]);
++
++        // R44: True count-indexed S=2 and S=3 shared verify curves (0 extra CUDA graphs — all shapes pre-warmed!)
++        if (S >= 2) {
++            const s2_widths = [_]usize{ 2, 4, 6, 8, 10, 12, 16, 18 };
++            var raw_s2: [8]f64 = @splat(0.0);
++            var prev2: f64 = 0.0;
++            for (s2_widths, 0..) |n, wi| {
++                if (n > fwd.MAX_DECODE_ROWS or l.nshared_s2 >= l.shared_s2.len) continue;
++                const measured = if (n == 2 and sh2_ms > 0.0) sh2_ms else blk: {
++                    var idx: usize = 0;
++                    for (0..2) |sl| {
++                        const cnt = n / 2 + @as(usize, if (sl < n % 2) 1 else 0);
++                        for (0..cnt) |j| {
++                            rows[idx] = .{ .slot = @intCast(sl), .pos = @intCast(64 + j), .token = 0 };
++                            idx += 1;
++                        }
++                    }
++                    break :blk try l.timeForward(io, rows[0..n], 3, 11, &rng, V);
++                };
++                raw_s2[wi] = measured;
++                const ms = @max(prev2 * 0.98, measured);
++                prev2 = ms;
++                l.shared_s2[l.nshared_s2] = .{ .width = @intCast(n), .ms = ms };
++                l.nshared_s2 += 1;
++            }
++            std.log.info("ergo shared S2 raw: w2={d:.2} w4={d:.2} w6={d:.2} w8={d:.2} w10={d:.2} w12={d:.2} w16={d:.2} w18={d:.2} ms", .{
++                raw_s2[0], raw_s2[1], raw_s2[2], raw_s2[3], raw_s2[4], raw_s2[5], raw_s2[6], raw_s2[7],
++            });
++            if (l.nshared_s2 >= 3) smoothConcaveMonotone(l.shared_s2[0..l.nshared_s2]);
++            if (l.nshared_s2 >= 8) {
++                std.log.info("ergo shared S2 smooth: w2={d:.2} w4={d:.2} w6={d:.2} w8={d:.2} w10={d:.2} w12={d:.2} w16={d:.2} w18={d:.2} ms", .{
++                    l.shared_s2[0].ms, l.shared_s2[1].ms, l.shared_s2[2].ms, l.shared_s2[3].ms,
++                    l.shared_s2[4].ms, l.shared_s2[5].ms, l.shared_s2[6].ms, l.shared_s2[7].ms,
++                });
++            }
++        }
++        if (S >= 3) {
++            const s3_widths = [_]usize{ 3, 6, 9, 12, 16, 20, 24 };
++            var raw_s3: [7]f64 = @splat(0.0);
++            var prev3: f64 = 0.0;
++            for (s3_widths, 0..) |n, wi| {
++                if (n > fwd.MAX_DECODE_ROWS or l.nshared_s3 >= l.shared_s3.len) continue;
++                var idx: usize = 0;
++                for (0..3) |sl| {
++                    const cnt = n / 3 + @as(usize, if (sl < n % 3) 1 else 0);
++                    for (0..cnt) |j| {
++                        rows[idx] = .{ .slot = @intCast(sl), .pos = @intCast(64 + j), .token = 0 };
++                        idx += 1;
++                    }
++                }
++                const measured = try l.timeForward(io, rows[0..n], 3, 11, &rng, V);
++                raw_s3[wi] = measured;
++                const ms = @max(prev3 * 0.98, measured);
++                prev3 = ms;
++                l.shared_s3[l.nshared_s3] = .{ .width = @intCast(n), .ms = ms };
++                l.nshared_s3 += 1;
++            }
++            std.log.info("ergo shared S3 raw: w3={d:.2} w6={d:.2} w9={d:.2} w12={d:.2} w16={d:.2} w20={d:.2} w24={d:.2} ms", .{
++                raw_s3[0], raw_s3[1], raw_s3[2], raw_s3[3], raw_s3[4], raw_s3[5], raw_s3[6],
++            });
++            if (l.nshared_s3 >= 3) smoothConcaveMonotone(l.shared_s3[0..l.nshared_s3]);
++        }
++        if (l.nshared_s4 >= 10) {
++            std.log.info("ergo shared S4 smooth: w4={d:.2} w8={d:.2} w12={d:.2} w16={d:.2} w20={d:.2} w24={d:.2} w32={d:.2} w36={d:.2} ms", .{
++                l.shared_s4[0].ms, l.shared_s4[2].ms, l.shared_s4[4].ms, l.shared_s4[5].ms,
++                l.shared_s4[6].ms, l.shared_s4[7].ms, l.shared_s4[8].ms, l.shared_s4[9].ms,
++            });
++        }
+ 
+         std.log.info("ergo costs (measured, distinct tokens): w1={d:.2} w2={d:.2} w3={d:.2} w4={d:.2} w5={d:.2} w6={d:.2} w7={d:.2} w8={d:.2} w9={d:.2} ms, draft={d:.2} ms (S2={d:.2} S3={d:.2} S4={d:.2})", .{
+             l.costs[0].ms,
+@@ -888,7 +1019,11 @@ pub const Lanes = struct {
+         var out_conf: [dspark.MAX_STREAMS * dspark.DRAFTS]f32 = undefined;
+         var out_alts: [dspark.MAX_STREAMS * 3]dspark.Drafter.AltStep = undefined;
+         var out_sib: [dspark.MAX_STREAMS]dspark.Drafter.SibExtra = undefined;
++        const dr_t0: i96 = if (l.r44_log) std.Io.Clock.awake.now(l.io).toNanoseconds() else 0;
+         try l.e.finishDraft(n, K, out[0 .. n * K], out_conf[0 .. n * K], out_alts[0 .. n * 3], out_sib[0..n]);
++        if (l.r44_log) {
++            l.r44_last_dr_ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(l.io).toNanoseconds() - dr_t0)) / 1e6;
++        }
+         if (l.e.model.ev_vdone_valid) {
+             l.e.model.ev_vdone_valid = false;
+             if (l.r24_log) {
+@@ -1021,11 +1156,52 @@ pub const Lanes = struct {
+             }
+             n += nr;
+         }
++        const ver_t0: i96 = if (l.r44_log) std.Io.Clock.awake.now(l.io).toNanoseconds() else 0;
++        const fb_before: u64 = l.e.nuc_fast_fb_rounds;
+         if (all_greedy) {
+             try l.e.forwardGreedy(rows[0..n]);
+         } else {
+             try l.e.forwardSample(rows[0..n], rules[0..n], metas[0..n], if (l.dspark_rej and l.e.dr != null) draft_idx[0..n] else null);
+         }
++        if (l.r44_log and !all_greedy) {
++            const ver_ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(l.io).toNanoseconds() - ver_t0)) / 1e6;
++            const si: usize = @min(windows.len, 4);
++            l.r44_s_cnt[si] += 1;
++            l.r44_s_rows[si] += n;
++            l.r44_s_ver_ms[si] += ver_ms;
++            l.r44_s_dr_ms[si] += l.r44_last_dr_ms;
++            l.r44_last_dr_ms = 0.0;
++            if (l.e.nuc_fast_fb_rounds > fb_before) l.r44_s_fb_cnt[si] += 1;
++            const bi: usize = if (n <= 4) 0 else if (n <= 8) 1 else if (n <= 12) 2 else if (n <= 15) 3 else if (n == 16) 4 else if (n <= 20) 5 else 6;
++            l.r44_bkt_cnt[bi] += 1;
++            l.r44_bkt_ver_ms[bi] += ver_ms;
++            l.r44_bkt_rows[bi] += n;
++            l.r44_batches += 1;
++            if ((l.r44_batches % 100) == 0) {
++                const avg = struct {
++                    fn f(sum: f64, cnt: u64) f64 {
++                        return if (cnt > 0) sum / @as(f64, @floatFromInt(cnt)) else 0.0;
++                    }
++                    fn r(sum: u64, cnt: u64) f64 {
++                        return if (cnt > 0) @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(cnt)) else 0.0;
++                    }
++                };
++                std.log.info("ergo r44_prof (b={d}): S1({d},r={d:.1},v={d:.1},d={d:.1}) S2({d},r={d:.1},v={d:.1},d={d:.1}) S3({d},r={d:.1},v={d:.1},d={d:.1}) S4({d},r={d:.1},v={d:.1},d={d:.1},fb={d}) | bkt[1-4:{d:.1}({d}) 5-8:{d:.1}({d}) 9-12:{d:.1}({d}) 13-15:{d:.1}({d}) 16:{d:.1}({d}) 17-20:{d:.1}({d}) 21+:{d:.1}({d})]", .{
++                    l.r44_batches,
++                    l.r44_s_cnt[1], avg.r(l.r44_s_rows[1], l.r44_s_cnt[1]), avg.f(l.r44_s_ver_ms[1], l.r44_s_cnt[1]), avg.f(l.r44_s_dr_ms[1], l.r44_s_cnt[1]),
++                    l.r44_s_cnt[2], avg.r(l.r44_s_rows[2], l.r44_s_cnt[2]), avg.f(l.r44_s_ver_ms[2], l.r44_s_cnt[2]), avg.f(l.r44_s_dr_ms[2], l.r44_s_cnt[2]),
++                    l.r44_s_cnt[3], avg.r(l.r44_s_rows[3], l.r44_s_cnt[3]), avg.f(l.r44_s_ver_ms[3], l.r44_s_cnt[3]), avg.f(l.r44_s_dr_ms[3], l.r44_s_cnt[3]),
++                    l.r44_s_cnt[4], avg.r(l.r44_s_rows[4], l.r44_s_cnt[4]), avg.f(l.r44_s_ver_ms[4], l.r44_s_cnt[4]), avg.f(l.r44_s_dr_ms[4], l.r44_s_cnt[4]), l.r44_s_fb_cnt[4],
++                    avg.f(l.r44_bkt_ver_ms[0], l.r44_bkt_cnt[0]), l.r44_bkt_cnt[0],
++                    avg.f(l.r44_bkt_ver_ms[1], l.r44_bkt_cnt[1]), l.r44_bkt_cnt[1],
++                    avg.f(l.r44_bkt_ver_ms[2], l.r44_bkt_cnt[2]), l.r44_bkt_cnt[2],
++                    avg.f(l.r44_bkt_ver_ms[3], l.r44_bkt_cnt[3]), l.r44_bkt_cnt[3],
++                    avg.f(l.r44_bkt_ver_ms[4], l.r44_bkt_cnt[4]), l.r44_bkt_cnt[4],
++                    avg.f(l.r44_bkt_ver_ms[5], l.r44_bkt_cnt[5]), l.r44_bkt_cnt[5],
++                    avg.f(l.r44_bkt_ver_ms[6], l.r44_bkt_cnt[6]), l.r44_bkt_cnt[6],
++                });
++            }
++        }
+         var r0: usize = 0;
+         for (windows, out) |w, *o| {
+             const lane = l.lanes.getPtr(w.stream).?;
+@@ -1820,6 +1996,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .e = e,
+         .l = .{
+             .gpa = gpa,
++            .io = io,
+             .e = e,
+             .free = if (su.slots == 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(su.slots)) - 1,
+             .conf_log = (envGet("TF_ERGO_CONF_LOG") != null),
+@@ -1827,6 +2004,10 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .conf_cal_greedy = envBoolDefault("TF_ERGO_CONF_CAL_GREEDY", false),
+             .cal_coherent = envBoolDefault("TF_ERGO_CAL_COHERENT", false),
+             .cal_direct = envBoolDefault("TF_ERGO_CAL_DIRECT", true),
++            .shared_per_s = envBoolDefault("TF_ERGO_SHARED_PER_S", true),
++            .verify_slope_ema = envBoolDefault("TF_ERGO_VERIFY_SLOPE_EMA", true),
++            .dspark_cal_pos = @intFromFloat(@max(64.0, @min(5000.0, envFloatDefault("TF_ERGO_DSPARK_CAL_POS", 256.0)))),
++            .r44_log = envBoolDefault("TF_ERGO_R44_LOG", false),
+             .alloc_shared_drafts = envBoolDefault("TF_ERGO_ALLOC_SHARED_DRAFTS", false),
+             .plain_guard = envBoolDefault("TF_ERGO_PLAIN_GUARD", false),
+             .adaptive_k = envBoolDefault("TF_ERGO_DSPARK_ADAPTIVE_K", true),

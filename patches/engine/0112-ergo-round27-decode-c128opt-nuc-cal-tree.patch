@@ -1,0 +1,277 @@
+diff --git a/zig/kernels/cuda/sample_slices.cuh b/zig/kernels/cuda/sample_slices.cuh
+index 1e68b5d9..057c302c 100644
+--- a/zig/kernels/cuda/sample_slices.cuh
++++ b/zig/kernels/cuda/sample_slices.cuh
+@@ -688,54 +688,81 @@ static_assert(sizeof(DistMz) == 16, "DistMz must be 16 bytes");
+ 
+ __device__ __forceinline__ void dist_nuc_mz_row(
+     const __nv_bfloat16* L, unsigned local_v, const Rule* rule, DistMz* out_mz) {
++    // R27: Single-pass vectorized online-softmax (lm, ls) halves BF16 logits DRAM reads on T=1.0 top_p=0.99!
+     __shared__ Shared s;
++    __shared__ float s_z[NSG];
+     const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+     const Rule rl = rule[row];
+     const __nv_bfloat16* Lp = L + static_cast<size_t>(row) * local_v;
+-    const Row r{Lp, local_v, rl.inv_t, t, lane, sg, 0u, 0u, 0u};
+-    float m;
++    float lm = -INFINITY;
+     float ls = 0.0f;
+     if ((local_v & 7u) == 0u) {
+         const uint4* L4 = reinterpret_cast<const uint4*>(Lp);
+         const unsigned n8 = local_v >> 3;
+-        float lm = -INFINITY;
+         for (unsigned i = t; i < n8; i += TG) {
+             const uint4 v4 = __ldg(L4 + i);
+             const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v4);
++            float v[8];
++            float bm = -INFINITY;
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+                 const float2 f = __bfloat1622float2(b[j]);
+-                lm = fmaxf(lm, fmaxf(f.x, f.y));
++                v[2 * j]     = f.x * rl.inv_t;
++                v[2 * j + 1] = f.y * rl.inv_t;
++                bm = fmaxf(bm, fmaxf(v[2 * j], v[2 * j + 1]));
+             }
+-        }
+-        lm = warp_max(lm * rl.inv_t);
+-        if (lane == 0u) s.fsh[sg] = lm;
+-        __syncthreads();
+-        m = -INFINITY;
+-        for (unsigned g = 0u; g < NSG; ++g) m = fmaxf(m, s.fsh[g]);
+-        __syncthreads();
+-        const float lo = m - NEVER;
+-        for (unsigned i = t; i < n8; i += TG) {
+-            const uint4 v4 = __ldg(L4 + i);
+-            const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v4);
++            if (bm > lm) {
++                if (ls > 0.0f) ls *= expf(lm - bm);
++                lm = bm;
++            }
++            const float lo = lm - NEVER;
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const float2 f = __bfloat1622float2(b[j]);
+-                const float vx = f.x * rl.inv_t;
+-                const float vy = f.y * rl.inv_t;
+-                if (vx >= lo) ls += expf(vx - m);
+-                if (vy >= lo) ls += expf(vy - m);
++            for (int j = 0; j < 8; ++j) {
++                if (v[j] >= lo) ls += expf(v[j] - lm);
+             }
+         }
+     } else {
+-        m = row_max(r, s);
++        const Row r{Lp, local_v, rl.inv_t, t, lane, sg, 0u, 0u, 0u};
+         for (unsigned i = t; i < local_v; i += TG) {
+-            const float d = r.v(i) - m;
+-            if (d >= -NEVER) ls += expf(d);
++            const float vx = r.v(i);
++            if (vx > lm) {
++                if (ls > 0.0f) ls *= expf(lm - vx);
++                lm = vx;
++            }
++            if (vx >= lm - NEVER) ls += expf(vx - lm);
+         }
+     }
+-    const float z_local = group_sum(ls, r, s);
+-    if (t == 0u) out_mz[row] = DistMz{m, z_local, 0u, 0u};
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float om = __shfl_xor_sync(0xffffffffu, lm, off);
++        const float os = __shfl_xor_sync(0xffffffffu, ls, off);
++        if (om > lm) {
++            ls = (ls > 0.0f ? ls * expf(lm - om) : 0.0f) + os;
++            lm = om;
++        } else if (os > 0.0f && om >= lm - NEVER) {
++            ls += os * expf(om - lm);
++        }
++    }
++    if (lane == 0u) {
++        s.fsh[sg] = lm;
++        s_z[sg] = ls;
++    }
++    __syncthreads();
++    if (t == 0u) {
++        float gm = -INFINITY;
++        float gz = 0.0f;
++        for (unsigned g = 0u; g < NSG; ++g) {
++            const float om = s.fsh[g];
++            const float os = s_z[g];
++            if (om > gm) {
++                gz = (gz > 0.0f ? gz * expf(gm - om) : 0.0f) + os;
++                gm = om;
++            } else if (os > 0.0f && om >= gm - NEVER) {
++                gz += os * expf(om - gm);
++            }
++        }
++        out_mz[row] = DistMz{gm, gz, 0u, 0u};
++    }
+ }
+ 
+ __device__ __forceinline__ void dist_nuc_hist_row(
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 7fc6bb33..7317465f 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -404,10 +404,12 @@ pub const Model = struct {
+     dec_plan32: bool = false,
+     q8_tc_small: bool = true,
+     q8_fast_dec: bool = true,
++    q8_c128_mask: u32 = 0x0B,
+     roce_sum: bool = true,
+     roce_fuse: bool = true,
+     roce_fuse_dspark: bool = true,
+     fuse_moe_roce: bool = true,
++    fuse_moe_roce_max_rows: usize = 4,
+     lmhead_pack_q8: bool = true,
+     prefill_w8a8: bool = true,
+     prefill_w8a8_fused: bool = true,
+@@ -464,10 +466,14 @@ pub const Model = struct {
+         m.dec_plan32 = envBoolDefault("TF_ERGO_DEC_PLAN32", false);
+         m.q8_tc_small = envBoolDefault("TF_ERGO_Q8_TC_SMALL", true);
+         m.q8_fast_dec = envBoolDefault("TF_ERGO_Q8_FAST_DEC", true);
++        // R27: Projection-specific Q8 c128 bitmask (default 0x0B: c128 on w7/w8 wqkv+wo & sh12/sh16 wo;
++        // R25 low-register q8_tc on sh12/sh16 wqkv & sh20..32 -> -2.96 ms sh16, -3.65 ms sh32, 0 bit diffs!).
++        m.q8_c128_mask = @intCast(envUsizeDefault("TF_ERGO_Q8_C128_MASK", 0x0B));
+         m.roce_sum = envBoolDefault("TF_ERGO_ROCE_SUM", true);
+         m.roce_fuse = envBoolDefault("TF_ERGO_ROCE_FUSE", true);
+         m.roce_fuse_dspark = envBoolDefault("TF_ERGO_ROCE_FUSE_DSPARK", true);
+         m.fuse_moe_roce = envBoolDefault("TF_ERGO_FUSE_MOE_ROCE", true);
++        m.fuse_moe_roce_max_rows = envUsizeDefault("TF_ERGO_FUSE_MOE_ROCE_MAX_ROWS", 4);
+         m.lmhead_pack_q8 = envBoolDefault("TF_ERGO_LMHEAD_PACK_Q8", true);
+         m.prefill_w8a8 = envBoolDefault("TF_ERGO_PREFILL_W8A8", true);
+         m.prefill_w8a8_fused = envBoolDefault("TF_ERGO_PREFILL_W8A8_FUSED", true);
+@@ -1105,15 +1111,25 @@ pub const Model = struct {
+                     return;
+                 }
+             } else if (!relu2 and (rows <= 8 or (rows >= 10 and rows <= 32))) {
++                const is_wqkv = (k >= 4096);
+                 if (rows <= 8) {
+-                    try cuda.launch.launch(m.f_q8_tc_c128_nt2_m8_bf16, .{ .grid = .{ .x = u((n + 15) / 16), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+-                    return;
++                    const bit: u32 = if (is_wqkv) 1 else 2;
++                    if ((m.q8_c128_mask & bit) != 0) {
++                        try cuda.launch.launch(m.f_q8_tc_c128_nt2_m8_bf16, .{ .grid = .{ .x = u((n + 15) / 16), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                        return;
++                    }
+                 } else if (rows <= 16) {
+-                    try cuda.launch.launch(m.f_q8_tc_c128_nt4_m16_bf16, .{ .grid = .{ .x = u((n + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+-                    return;
++                    const bit: u32 = if (is_wqkv) 4 else 8;
++                    if ((m.q8_c128_mask & bit) != 0) {
++                        try cuda.launch.launch(m.f_q8_tc_c128_nt4_m16_bf16, .{ .grid = .{ .x = u((n + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                        return;
++                    }
+                 } else {
+-                    try cuda.launch.launch(m.f_q8_tc_c128_nt4_m32_bf16, .{ .grid = .{ .x = u((n + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+-                    return;
++                    const bit: u32 = if (is_wqkv) 16 else 32;
++                    if ((m.q8_c128_mask & bit) != 0) {
++                        try cuda.launch.launch(m.f_q8_tc_c128_nt4_m32_bf16, .{ .grid = .{ .x = u((n + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                        return;
++                    }
+                 }
+             }
+         }
+@@ -4139,7 +4155,7 @@ pub const Model = struct {
+                 // where exp_norm_sum is tiny 2-4 CTAs & 1-hop; keep overlapped exp_norm_sum + PreShared for rows>=5!).
+                 const tap_idx: ?usize = if (m.dr) |dr| dr.tapIndex(li) else null;
+                 var fused_moe_done = false;
+-                if (!fast_prompt and overlap_shared_ar and m.fuse_moe_roce and m.roce_fuse and m.w.world == 4 and rows >= 1 and rows <= 4 and rows * H * 2 <= m.roce_max_bytes) {
++                if (!fast_prompt and overlap_shared_ar and m.fuse_moe_roce and m.roce_fuse and m.w.world == 4 and rows >= 1 and rows <= m.fuse_moe_roce_max_rows and rows * H * 2 <= m.roce_max_bytes) {
+                     if (m.roce_multi) |rm| {
+                         if (rm.canFuseErgoMoe(rows * H * 2, rows)) {
+                             if (do_overlap) {
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index ba004807..18e9134a 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -414,12 +414,12 @@ pub const Lanes = struct {
+             try l.e.forwardGreedy(rows[0..ww]);
+         }
+ 
+-        // R25: Interleaved paired blocks across w1..w5 (1<->2, 2<->3, 3<->4, 4<->5) with n_pairs=4
+-        // eliminates boot-to-boot w4/w5 routing variance (+3.5ms spikes) that distorted allocator cutoffs!
+-        var paired_ms = [5]f64{ 0.0, 0.0, 0.0, 0.0, 0.0 };
++        // R25/R27: Interleaved paired ABBA blocks across w1..w7 (1<->2 .. 6<->7) with n_pairs=4
++        // eliminates boot-to-boot w4..w7 routing variance that distorted C=1 Prose allocator cutoffs!
++        var paired_ms = [7]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+         {
+             const n_pairs: usize = 4;
+-            for ([_]usize{ 4, 5 }) |ww| {
++            for ([_]usize{ 4, 5, 6, 7 }) |ww| {
+                 if (ww > max_window or ww > fwd.MAX_DECODE_ROWS) continue;
+                 for (0..ww) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 1000 + @as(i64, @intCast(j)) };
+                 try l.e.forwardGreedy(rows[0..ww]);
+@@ -455,7 +455,7 @@ pub const Lanes = struct {
+             const med_d12 = @max(0.0, 0.25 * (d12[2] + d12[3] + d12[4] + d12[5]));
+             paired_ms[1] = paired_ms[0] + med_d12;
+ 
+-            for ([_]usize{ 2, 3, 4 }) |lo_w| {
++            for ([_]usize{ 2, 3, 4, 5, 6 }) |lo_w| {
+                 const hi_w = lo_w + 1;
+                 var dd: [n_pairs * 2]f64 = undefined;
+                 for (0..n_pairs) |p| {
+@@ -486,7 +486,7 @@ pub const Lanes = struct {
+         var prev_ms: f64 = 0.0;
+         for (win_widths) |w| {
+             if (w > max_window or w > fwd.MAX_DECODE_ROWS) continue;
+-            const measured = if (w <= 5) paired_ms[w - 1] else blk: {
++            const measured = if (w <= 7) paired_ms[w - 1] else blk: {
+                 for (0..w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 0 };
+                 const reps: usize = if (w <= dspark.BLOCK) 9 else 7;
+                 break :blk try l.timeForward(io, rows[0..w], 2, reps, &rng, V);
+@@ -652,6 +652,7 @@ pub const Lanes = struct {
+             }
+             var draft_k4_ms: f64 = 0.0;
+             var draft_k6_ms: f64 = 0.0;
++            var s2_k4_ms: f64 = 0.0;
+             if (e.dr.?.is_causal) {
+                 inline for (.{ .{ 4, &draft_k4_ms }, .{ 6, &draft_k6_ms } }) |pair| {
+                     const bk = pair[0];
+@@ -684,13 +685,14 @@ pub const Lanes = struct {
+                         std.mem.sort(f64, &km, {}, std.sort.asc(f64));
+                         pair[1].* = km[km.len / 2];
+                     }
++                    if (ns_k == 2) s2_k4_ms = dk4;
+                     std.log.info("ergo dspark causal K costs (S{d}): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, dk4, dk6, draft_s_ms[ns_k - 1] });
+                 }
+             }
+-            l.draft_ms = draft_s_ms[0];
+-            // Use real measured S2 draft cost for shared pricing
++            l.draft_ms = if (l.adaptive_k_samp and e.dr.?.is_causal and draft_k6_ms > 0.0) draft_k6_ms else draft_s_ms[0];
++            // Use active S2 draft cost (K4 when adaptive_k_samp is enabled) for shared pricing
+             l.shared_draft_ms = if (max_s_time >= 2)
+-                draft_s_ms[1]
++                (if (l.adaptive_k_samp and e.dr.?.is_causal and s2_k4_ms > 0.0) s2_k4_ms else draft_s_ms[1])
+             else
+                 l.draft_ms;
+         } else {
+@@ -1311,7 +1313,7 @@ pub const Lanes = struct {
+         const alpha: f64 = if (is_c4) l.tree_alpha_c4 else if (is_c2) l.tree_alpha_sh else l.tree_alpha;
+         const beta: f64 = if (is_c4) l.tree_beta_c4 else if (is_c2) l.tree_beta_sh else l.tree_beta;
+         const base_cap: f64 = if (is_c4) l.tree_cap_c4 else if (is_c2) l.tree_cap_sh else l.tree_cap;
+-        const long_mult: f64 = if (s.cache_len > 4096) @as(f64, l.tree_long_boost) else 1.0;
++        const long_mult: f64 = if (s.cache_len > 4096) (if (n_lanes == 1) @as(f64, l.tree_long_boost) else 1.12) else 1.0;
+         const cap: f64 = @min(0.85, base_cap * long_mult);
+         const x1b_sc: f64 = if (n_lanes > 1) l.tree_x1b_scale_sh else l.tree_x1b_scale;
+         const q_blend: f64 = l.tree_q_blend;
+@@ -1781,7 +1783,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .tree_alpha_c4 = envFloatDefault("TF_ERGO_TREE_ALPHA_C4", 0.75),
+             .tree_beta_c4 = envFloatDefault("TF_ERGO_TREE_BETA_C4", 0.72),
+             .tree_cap_c4 = envFloatDefault("TF_ERGO_TREE_CAP_C4", 0.46),
+-            .tree_long_boost = envFloatDefault("TF_ERGO_TREE_LONG_BOOST", 1.12),
++            .tree_long_boost = envFloatDefault("TF_ERGO_TREE_LONG_BOOST", 1.24),
+             .tree_q_blend = envFloatDefault("TF_ERGO_TREE_Q_BLEND", 1.00),
+             .tree_q_gamma = envFloatDefault("TF_ERGO_TREE_Q_GAMMA", 0.70),
+             .tree_q_gamma_sh = envFloatDefault("TF_ERGO_TREE_Q_GAMMA_SH", 0.65),
+@@ -1797,7 +1799,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .tree_x1bc = envBoolDefault("TF_ERGO_TREE_X1BC", true),
+             .tree_axb = envBoolDefault("TF_ERGO_TREE_AXB", true),
+             .tree_abx = envBoolDefault("TF_ERGO_TREE_ABX", true),
+-            .tree_x1b_scale = envFloatDefault("TF_ERGO_TREE_X1B_SCALE", 1.0),
++            .tree_x1b_scale = envFloatDefault("TF_ERGO_TREE_X1B_SCALE", 1.12),
+             .tree_x1b_scale_sh = envFloatDefault("TF_ERGO_TREE_X1B_SCALE_SH", 0.95),
+             .tree_x1bc_scale = envFloatDefault("TF_ERGO_TREE_X1BC_SCALE", 1.12),
+             .tree_axb_scale = envFloatDefault("TF_ERGO_TREE_AXB_SCALE", 0.95),

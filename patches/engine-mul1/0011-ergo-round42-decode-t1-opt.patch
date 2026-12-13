@@ -1,0 +1,597 @@
+diff --git a/zig/kernels/cuda/ergo/attention.cu b/zig/kernels/cuda/ergo/attention.cu
+index 2ce41296..62b3bad6 100644
+--- a/zig/kernels/cuda/ergo/attention.cu
++++ b/zig/kernels/cuda/ergo/attention.cu
+@@ -316,7 +316,7 @@ __device__ __forceinline__ void fwht128_layout_b(float (&v)[32], int t) {
+ // TensorCore GQA-grouped Split-K decode attention over FP8 E4M3 or Q5 Hadamard KV cache (D = 128, G = 8).
+ // Native 1-inst FP8->FP16 widen, row-major Ks/Vs + ldmatrix.x2(.trans) (zero scalar Vt transpose!), running tile-max Vsc.
+ // Grid: (n_kv_heads, rows, n_chunks), Block: (128, 1, 1) -> 4 warps/CTA.
+-template <bool KV5>
++template <bool KV5, bool Q_PRE_F16 = false>
+ __device__ __forceinline__ void ergo_attn_decode_tc_impl(
+     const __nv_bfloat16* __restrict__ q,   // [rows, n_heads, 128]
+     const unsigned char* __restrict__ kc,  // [slots, kv_cap, n_kv_heads, 128 or 80]
+@@ -381,8 +381,15 @@ __device__ __forceinline__ void ergo_attn_decode_tc_impl(
+     const float sl2 = scale * 1.4426950408889634f;
+     uint32_t qa[8][2];
+     {
+-        const __nv_bfloat16* qp = q + ((size_t)r * n_heads + hk * G + g) * D;
+-        if constexpr (KV5) {
++        if constexpr (KV5 && Q_PRE_F16) {
++            const __half* qp = reinterpret_cast<const __half*>(q) + ((size_t)r * n_heads + hk * G + g) * D;
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                qa[s][0] = *reinterpret_cast<const uint32_t*>(qp + 16 * s + 2 * t);
++                qa[s][1] = *reinterpret_cast<const uint32_t*>(qp + 16 * s + 8 + 2 * t);
++            }
++        } else if constexpr (KV5) {
++            const __nv_bfloat16* qp = q + ((size_t)r * n_heads + hk * G + g) * D;
+             float qv[16][2];
+ #pragma unroll
+             for (int s = 0; s < 8; ++s) {
+@@ -398,6 +405,7 @@ __device__ __forceinline__ void ergo_attn_decode_tc_impl(
+                 qa[s][1] = pack_f16(qv[2 * s + 1][0], qv[2 * s + 1][1]);
+             }
+         } else {
++            const __nv_bfloat16* qp = q + ((size_t)r * n_heads + hk * G + g) * D;
+ #pragma unroll
+             for (int s = 0; s < 8; ++s) {
+                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(qp + 16 * s + 2 * t));
+@@ -691,7 +699,25 @@ extern "C" __global__ void __launch_bounds__(128, 4) ergo_attn_decode_q5_tc(
+     float* __restrict__ pl,
+     int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int window,
+     int chunk_keys, int n_chunks, float scale) {
+-    ergo_attn_decode_tc_impl<true>(
++    ergo_attn_decode_tc_impl<true, false>(
++        q, kc, ks, vc, vs, pos_buf, slot_buf, po, pm, pl,
++        rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) ergo_attn_decode_q5_tc_qf16(
++    const __nv_bfloat16* __restrict__ q,
++    const unsigned char* __restrict__ kc,
++    const __nv_bfloat16* __restrict__ ks,
++    const unsigned char* __restrict__ vc,
++    const __nv_bfloat16* __restrict__ vs,
++    const int* __restrict__ pos_buf,
++    const int* __restrict__ slot_buf,
++    float* __restrict__ po,
++    float* __restrict__ pm,
++    float* __restrict__ pl,
++    int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int window,
++    int chunk_keys, int n_chunks, float scale) {
++    ergo_attn_decode_tc_impl<true, true>(
+         q, kc, ks, vc, vs, pos_buf, slot_buf, po, pm, pl,
+         rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
+ }
+@@ -1443,7 +1469,7 @@ __device__ __forceinline__ void q5_unpack_32_to_f16_smem_swz(
+         pack_f16((float)q5_sx(w4 >> 22) * mult, (float)q5_sx(w4 >> 27) * mult));
+ }
+ 
+-template <bool OUT_BF16>
++template <bool OUT_BF16, bool Q_PRE_FP8 = false>
+ __device__ __forceinline__ void ergo_attn_verify_q5_async_b10_impl(
+     const __nv_bfloat16* __restrict__ q,
+     const unsigned char* __restrict__ kc,
+@@ -1516,33 +1542,48 @@ __device__ __forceinline__ void ergo_attn_verify_q5_async_b10_impl(
+ 
+     if (live0 || live1) {
+         const int sr[2] = { live0 ? row0 : meta_sh[0], live1 ? (row0 + 1) : meta_sh[0] };
+-#pragma unroll
+-        for (int r = 0; r < 2; ++r) {
+-            const __nv_bfloat16* qp = q + ((size_t)sr[r] * n_heads + hk * G + g) * D;
+-            float v[32], am = 0.0f;
+-#pragma unroll
+-            for (int s = 0; s < 8; ++s) {
+-                const uint2 u = *reinterpret_cast<const uint2*>(qp + s * 16 + t * 4);
+-                const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&u);
+-                const float2 f0 = __bfloat1622float2(b[0]), f1 = __bfloat1622float2(b[1]);
+-                v[4 * s + 0] = f0.x; v[4 * s + 1] = f0.y; v[4 * s + 2] = f1.x; v[4 * s + 3] = f1.y;
++        if constexpr (Q_PRE_FP8) {
++            const uint8_t* q_fp8 = reinterpret_cast<const uint8_t*>(q);
++            const float* q_sc_ptr = reinterpret_cast<const float*>(q_fp8 + (size_t)rows * n_heads * D);
++#pragma unroll
++            for (int r = 0; r < 2; ++r) {
++                const size_t h_idx = (size_t)sr[r] * n_heads + hk * G + g;
++                if (t == 0) Qsc[2 * warp + r][g] = __ldg(q_sc_ptr + h_idx);
++                const uint8_t* qp = q_fp8 + h_idx * D;
++                const int qr = warp * 16 + r * 8 + g;
++                const int s0 = t, s1 = t + 4;
++                *reinterpret_cast<uint4*>(&Qs[qr][((s0 ^ (qr & 7)) << 4)]) = *reinterpret_cast<const uint4*>(qp + s0 * 16);
++                *reinterpret_cast<uint4*>(&Qs[qr][((s1 ^ (qr & 7)) << 4)]) = *reinterpret_cast<const uint4*>(qp + s1 * 16);
+             }
+-            fwht128_layout_b(v, t);
++        } else {
+ #pragma unroll
+-            for (int i = 0; i < 32; ++i) am = fmaxf(am, fabsf(v[i]));
++            for (int r = 0; r < 2; ++r) {
++                const __nv_bfloat16* qp = q + ((size_t)sr[r] * n_heads + hk * G + g) * D;
++                float v[32], am = 0.0f;
+ #pragma unroll
+-            for (int off = 1; off < 4; off <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+-            const float qs = (am > 1e-12f) ? (am / 448.0f) : 1.0f;
+-            if (t == 0) Qsc[2 * warp + r][g] = qs;
+-            const float iq = 1.0f / qs;
+-            const int qr = warp * 16 + r * 8 + g;
++                for (int s = 0; s < 8; ++s) {
++                    const uint2 u = *reinterpret_cast<const uint2*>(qp + s * 16 + t * 4);
++                    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&u);
++                    const float2 f0 = __bfloat1622float2(b[0]), f1 = __bfloat1622float2(b[1]);
++                    v[4 * s + 0] = f0.x; v[4 * s + 1] = f0.y; v[4 * s + 2] = f1.x; v[4 * s + 3] = f1.y;
++                }
++                fwht128_layout_b(v, t);
+ #pragma unroll
+-            for (int s = 0; s < 8; ++s) {
+-                const int c = ((s ^ (qr & 7)) << 4) + t * 4;
+-                uint16_t el, eh;
+-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(el) : "f"(v[4 * s + 1] * iq), "f"(v[4 * s] * iq));
+-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(eh) : "f"(v[4 * s + 3] * iq), "f"(v[4 * s + 2] * iq));
+-                *reinterpret_cast<uint32_t*>(&Qs[qr][c]) = (uint32_t)el | ((uint32_t)eh << 16);
++                for (int i = 0; i < 32; ++i) am = fmaxf(am, fabsf(v[i]));
++#pragma unroll
++                for (int off = 1; off < 4; off <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
++                const float qs = (am > 1e-12f) ? (am / 448.0f) : 1.0f;
++                if (t == 0) Qsc[2 * warp + r][g] = qs;
++                const float iq = 1.0f / qs;
++                const int qr = warp * 16 + r * 8 + g;
++#pragma unroll
++                for (int s = 0; s < 8; ++s) {
++                    const int c = ((s ^ (qr & 7)) << 4) + t * 4;
++                    uint16_t el, eh;
++                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(el) : "f"(v[4 * s + 1] * iq), "f"(v[4 * s] * iq));
++                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(eh) : "f"(v[4 * s + 3] * iq), "f"(v[4 * s + 2] * iq));
++                    *reinterpret_cast<uint32_t*>(&Qs[qr][c]) = (uint32_t)el | ((uint32_t)eh << 16);
++                }
+             }
+         }
+     }
+@@ -1801,7 +1842,7 @@ extern "C" __global__ void __launch_bounds__(160, 3) ergo_attn_verify_q5_tc_b10(
+     float* __restrict__ po, float* __restrict__ pm, float* __restrict__ pl,
+     int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int window,
+     int chunk_keys, int n_chunks, float scale) {
+-    ergo_attn_verify_q5_async_b10_impl<false>(
++    ergo_attn_verify_q5_async_b10_impl<false, false>(
+         q, kc, ks, vc, vs, pos_buf, rope_pos_buf, tree_mask_buf, slot_buf, grp_start, grp_len, grp_count,
+         po, pm, pl, rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
+ }
+@@ -1816,7 +1857,37 @@ extern "C" __global__ void __launch_bounds__(160, 3) ergo_attn_verify_q5_tc_b10_
+     __nv_bfloat16* __restrict__ po, float* __restrict__ pm, float* __restrict__ pl,
+     int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int window,
+     int chunk_keys, int n_chunks, float scale) {
+-    ergo_attn_verify_q5_async_b10_impl<true>(
++    ergo_attn_verify_q5_async_b10_impl<true, false>(
++        q, kc, ks, vc, vs, pos_buf, rope_pos_buf, tree_mask_buf, slot_buf, grp_start, grp_len, grp_count,
++        po, pm, pl, rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
++}
++
++extern "C" __global__ void __launch_bounds__(160, 3) ergo_attn_verify_q5_tc_b10_qfp8(
++    const __nv_bfloat16* __restrict__ q,
++    const unsigned char* __restrict__ kc, const __nv_bfloat16* __restrict__ ks,
++    const unsigned char* __restrict__ vc, const __nv_bfloat16* __restrict__ vs,
++    const int* __restrict__ pos_buf, const int* __restrict__ rope_pos_buf,
++    const uint32_t* __restrict__ tree_mask_buf, const int* __restrict__ slot_buf,
++    const int* __restrict__ grp_start, const int* __restrict__ grp_len, const int* __restrict__ grp_count,
++    float* __restrict__ po, float* __restrict__ pm, float* __restrict__ pl,
++    int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int window,
++    int chunk_keys, int n_chunks, float scale) {
++    ergo_attn_verify_q5_async_b10_impl<false, true>(
++        q, kc, ks, vc, vs, pos_buf, rope_pos_buf, tree_mask_buf, slot_buf, grp_start, grp_len, grp_count,
++        po, pm, pl, rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
++}
++
++extern "C" __global__ void __launch_bounds__(160, 3) ergo_attn_verify_q5_tc_b10_bf16po_qfp8(
++    const __nv_bfloat16* __restrict__ q,
++    const unsigned char* __restrict__ kc, const __nv_bfloat16* __restrict__ ks,
++    const unsigned char* __restrict__ vc, const __nv_bfloat16* __restrict__ vs,
++    const int* __restrict__ pos_buf, const int* __restrict__ rope_pos_buf,
++    const uint32_t* __restrict__ tree_mask_buf, const int* __restrict__ slot_buf,
++    const int* __restrict__ grp_start, const int* __restrict__ grp_len, const int* __restrict__ grp_count,
++    __nv_bfloat16* __restrict__ po, float* __restrict__ pm, float* __restrict__ pl,
++    int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int window,
++    int chunk_keys, int n_chunks, float scale) {
++    ergo_attn_verify_q5_async_b10_impl<true, true>(
+         q, kc, ks, vc, vs, pos_buf, rope_pos_buf, tree_mask_buf, slot_buf, grp_start, grp_len, grp_count,
+         po, pm, pl, rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
+ }
+diff --git a/zig/kernels/cuda/ergo/dspark.cu b/zig/kernels/cuda/ergo/dspark.cu
+index 7fe2b2dd..a9d058c4 100644
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -223,7 +223,7 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_bf16(
+     __nv_bfloat16* __restrict__ kc,      // [slots, ring, n_kv, 128]
+     __nv_bfloat16* __restrict__ vc,      // [slots, ring, n_kv, 128]
+     int rows, int n_q, int n_kv, int ring, float eps) {
+-    __shared__ float smem[4];
++    __shared__ float smem[8];
+     __shared__ float vals[128];
+     const int d = threadIdx.x;
+     const int r = blockIdx.y;
+@@ -283,7 +283,7 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_fp8(
+     unsigned char* __restrict__ vc,      // [slots, ring, n_kv, 128] e4m3
+     float* __restrict__ vs_arr,          // [slots, ring, n_kv]
+     int rows, int n_q, int n_kv, int ring, float eps) {
+-    __shared__ float smem[4];
++    __shared__ float smem[8];
+     __shared__ float vals[128];
+     const int d = threadIdx.x;
+     const int r = blockIdx.y;
+@@ -320,27 +320,19 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_fp8(
+         const float out_k = (d < 64) ? (v0 * c - v1 * s) : (v1 * c + v0 * s);
+         const float out_v = bf2f(vs_in[d]);
+ 
+-        // Block-128 max reduction for per-head-row E4M3 scales
++        // Block-128 max reduction for per-head-row E4M3 scales (disjoint smem[0..3] for K, smem[4..7] for V -> 0 races!)
+         float ak = fabsf(out_k), av = fabsf(out_v);
+         for (int off = 16; off > 0; off >>= 1) {
+             ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off));
+             av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off));
+         }
+-        if ((d & 31) == 0) smem[d >> 5] = ak;
+-        __syncthreads();
+-        if (d < 4) ak = smem[d];
+-        for (int off = 2; off > 0; off >>= 1) ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off));
+-        if (d == 0) smem[0] = ak;
+-        __syncthreads();
+-        const float k_amax = smem[0];
+-
+-        if ((d & 31) == 0) smem[d >> 5] = av;
+-        __syncthreads();
+-        if (d < 4) av = smem[d];
+-        for (int off = 2; off > 0; off >>= 1) av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off));
+-        if (d == 0) smem[0] = av;
++        if ((d & 31) == 0) {
++            smem[d >> 5] = ak;
++            smem[4 + (d >> 5)] = av;
++        }
+         __syncthreads();
+-        const float v_amax = smem[0];
++        const float k_amax = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
++        const float v_amax = fmaxf(fmaxf(smem[4], smem[5]), fmaxf(smem[6], smem[7]));
+ 
+         const float k_sc = (k_amax > 1e-12f) ? (k_amax / 448.0f) : 1.0f;
+         const float v_sc = (v_amax > 1e-12f) ? (v_amax / 448.0f) : 1.0f;
+diff --git a/zig/kernels/cuda/ergo/glue.cu b/zig/kernels/cuda/ergo/glue.cu
+index d3adac1d..f2f273a3 100644
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -487,7 +487,8 @@ __device__ __forceinline__ void quant_warp_128(
+ }
+ }  // namespace tf_kv_q5
+ 
+-extern "C" __global__ void ergo_qk_norm_rope_kv_q5(
++template <int Q_MODE>
++__device__ __forceinline__ void ergo_qk_norm_rope_kv_q5_impl(
+     const __nv_bfloat16* __restrict__ qkv,
+     const float* __restrict__ q_norm,
+     const float* __restrict__ k_norm,
+@@ -551,7 +552,62 @@ extern "C" __global__ void ergo_qk_norm_rope_kv_q5(
+     if (head < n_heads) {
+         const float qv = __bfloat162float(qkv[(size_t)r * qkv_stride + (size_t)head * 128 + d]);
+         const float qn = apply_rope_scale(rms_128(qv, q_norm));
+-        q_out[((size_t)r * n_heads + head) * 128 + d] = __float2bfloat16_rn(qn);
++        if constexpr (Q_MODE == 0) {
++            q_out[((size_t)r * n_heads + head) * 128 + d] = __float2bfloat16_rn(qn);
++        } else {
++            const int lane = d & 31;
++            float v = qn;
++#pragma unroll
++            for (int h = 1; h < 32; h <<= 1) {
++                const float peer = __shfl_xor_sync(0xffffffffu, v, h);
++                v = (lane & h) ? (peer - v) : (v + peer);
++            }
++            sh_f[d] = v;
++            __syncthreads();
++            {
++                const float peer = sh_f[d ^ 32];
++                v = (d & 32) ? (peer - v) : (v + peer);
++            }
++            __syncthreads();
++            sh_f[d] = v;
++            __syncthreads();
++            {
++                const float peer = sh_f[d ^ 64];
++                v = (d & 64) ? (peer - v) : (v + peer);
++            }
++            v *= tf_kv_q5::HS128;
++            if constexpr (Q_MODE == 1) {
++                float am = fabsf(v);
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
++                if (lane == 0) red[d >> 5] = am;
++                __syncthreads();
++                am = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
++                const float qs = (am > 1e-12f) ? (am / 448.0f) : 1.0f;
++                const float iq = 1.0f / qs;
++                const float vp = __shfl_xor_sync(0xffffffffu, v, 1);
++                uint16_t el = 0;
++                if ((d & 1) == 0) {
++                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(el) : "f"(vp * iq), "f"(v * iq));
++                }
++                const uint32_t el32 = (uint32_t)el;
++                const uint32_t eh32 = __shfl_xor_sync(0xffffffffu, el32, 2);
++                uint8_t* q_fp8 = reinterpret_cast<uint8_t*>(q_out);
++                if ((d & 3) == 0) {
++                    *reinterpret_cast<uint32_t*>(q_fp8 + ((size_t)r * n_heads + head) * 128 + d) = el32 | (eh32 << 16);
++                }
++                if (d == 0) {
++                    float* q_sc = reinterpret_cast<float*>(q_fp8 + (size_t)rows * n_heads * 128);
++                    q_sc[(size_t)r * n_heads + head] = qs;
++                }
++            } else {
++                const float vp = __shfl_xor_sync(0xffffffffu, v, 1);
++                if ((d & 1) == 0) {
++                    __half2* q_f16 = reinterpret_cast<__half2*>(q_out);
++                    q_f16[((size_t)r * n_heads + head) * 64 + (d >> 1)] = __floats2half2_rn(v, vp);
++                }
++            }
++        }
+     } else if (head < n_qk) {
+         const int kh = head - n_heads;
+         const int slot = slot_buf[r];
+@@ -570,6 +626,36 @@ extern "C" __global__ void ergo_qk_norm_rope_kv_q5(
+     }
+ }
+ 
++extern "C" __global__ void ergo_qk_norm_rope_kv_q5(
++    const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_norm, const float* __restrict__ k_norm,
++    const float2* __restrict__ rope_cs, const int* __restrict__ pos_buf, const int* __restrict__ slot_buf,
++    __nv_bfloat16* __restrict__ q_out, unsigned char* __restrict__ kc, __nv_bfloat16* __restrict__ ks,
++    unsigned char* __restrict__ vc, __nv_bfloat16* __restrict__ vs,
++    int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int use_rope, float qk_scale, float eps) {
++    ergo_qk_norm_rope_kv_q5_impl<0>(qkv, q_norm, k_norm, rope_cs, pos_buf, slot_buf, q_out, kc, ks, vc, vs,
++                                    rows, n_heads, n_kv_heads, kv_cap, ring_size, use_rope, qk_scale, eps);
++}
++
++extern "C" __global__ void ergo_qk_norm_rope_kv_q5_qfp8(
++    const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_norm, const float* __restrict__ k_norm,
++    const float2* __restrict__ rope_cs, const int* __restrict__ pos_buf, const int* __restrict__ slot_buf,
++    __nv_bfloat16* __restrict__ q_out, unsigned char* __restrict__ kc, __nv_bfloat16* __restrict__ ks,
++    unsigned char* __restrict__ vc, __nv_bfloat16* __restrict__ vs,
++    int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int use_rope, float qk_scale, float eps) {
++    ergo_qk_norm_rope_kv_q5_impl<1>(qkv, q_norm, k_norm, rope_cs, pos_buf, slot_buf, q_out, kc, ks, vc, vs,
++                                    rows, n_heads, n_kv_heads, kv_cap, ring_size, use_rope, qk_scale, eps);
++}
++
++extern "C" __global__ void ergo_qk_norm_rope_kv_q5_qf16(
++    const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_norm, const float* __restrict__ k_norm,
++    const float2* __restrict__ rope_cs, const int* __restrict__ pos_buf, const int* __restrict__ slot_buf,
++    __nv_bfloat16* __restrict__ q_out, unsigned char* __restrict__ kc, __nv_bfloat16* __restrict__ ks,
++    unsigned char* __restrict__ vc, __nv_bfloat16* __restrict__ vs,
++    int rows, int n_heads, int n_kv_heads, int kv_cap, int ring_size, int use_rope, float qk_scale, float eps) {
++    ergo_qk_norm_rope_kv_q5_impl<2>(qkv, q_norm, k_norm, rope_cs, pos_buf, slot_buf, q_out, kc, ks, vc, vs,
++                                    rows, n_heads, n_kv_heads, kv_cap, ring_size, use_rope, qk_scale, eps);
++}
++
+ extern "C" __global__ void __launch_bounds__(128) ergo_i32_qk_norm_rope_kv_q5(
+     const int32_t* __restrict__ qkv_i32,
+     const float* __restrict__ a_sc,
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index a6b9fb4b..2374fd2a 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -268,6 +268,8 @@ pub const Model = struct {
+     f_gather_res_norm: cuda.Function,
+     f_rope_cos_sin: cuda.Function,
+     f_qk_rope_kv: cuda.Function,
++    f_qk_rope_kv_qfp8: cuda.Function,
++    f_qk_rope_kv_qf16: cuda.Function,
+     f_i32_qk_rope_kv: cuda.Function,
+     f_sum_residual_norm_bf16: cuda.Function,
+     f_residual_norm_bf16: cuda.Function,
+@@ -433,9 +435,12 @@ pub const Model = struct {
+     f_unpack_logits_bf16: cuda.Function,
+     f_attn_build_groups: cuda.Function,
+     f_attn_decode_tc: cuda.Function,
++    f_attn_decode_tc_qf16: cuda.Function,
+     f_attn_verify_tc: cuda.Function,
+     f_attn_verify_tc_b10: cuda.Function,
+     f_attn_verify_tc_b10_bf16po: cuda.Function,
++    f_attn_verify_tc_b10_qfp8: cuda.Function,
++    f_attn_verify_tc_b10_bf16po_qfp8: cuda.Function,
+     f_compact_kv: cuda.Function,
+     f_attn_merge: cuda.Function,
+     f_attn_merge_bf16: cuda.Function,
+@@ -449,6 +454,7 @@ pub const Model = struct {
+     slots: usize,
+     kv_bytes: usize = 0,
+     kv5: bool = true,
++    q5_qhoist: bool = true,
+     rot_in_par: bool = true,
+     up_k6_sk: bool = true,
+     up_k6_sk_max: usize = 6,
+@@ -581,6 +587,7 @@ pub const Model = struct {
+         m.dspark_fused_silu = envBoolDefault("TF_ERGO_DSPARK_FUSED_SILU", true);
+         m.k5_r1_opt = envBoolDefault("TF_ERGO_K5_R1_OPT", true);
+         m.kv5 = envBoolDefault("TF_ERGO_KV5", true);
++        m.q5_qhoist = envBoolDefault("TF_ERGO_Q5_QHOIST", true);
+         m.rot_in_par = envBoolDefault("TF_ERGO_ROT_IN_PAR", true);
+         m.up_k6_sk = envBoolDefault("TF_ERGO_UP_K6_SK", true);
+         m.up_k6_sk_max = envUsizeDefault("TF_ERGO_UP_K6_SK_MAX", 6);
+@@ -750,6 +757,8 @@ pub const Model = struct {
+         m.f_gather_res_norm = try m.m_glue.function("ergo_gather_res_norm");
+         m.f_rope_cos_sin = try m.m_glue.function("ergo_rope_cos_sin");
+         m.f_qk_rope_kv = try m.m_glue.function(if (m.kv5) "ergo_qk_norm_rope_kv_q5" else "ergo_qk_norm_rope_kv_fp8");
++        m.f_qk_rope_kv_qfp8 = try m.m_glue.function("ergo_qk_norm_rope_kv_q5_qfp8");
++        m.f_qk_rope_kv_qf16 = try m.m_glue.function("ergo_qk_norm_rope_kv_q5_qf16");
+         m.f_i32_qk_rope_kv = try m.m_glue.function(if (m.kv5) "ergo_i32_qk_norm_rope_kv_q5" else "ergo_i32_qk_norm_rope_kv_fp8");
+         m.f_sum_residual_norm_bf16 = try m.m_glue.function("ergo_sum_ranks_residual_norm_bf16");
+         m.f_residual_norm_bf16 = try m.m_glue.function("ergo_residual_norm_bf16");
+@@ -915,9 +924,12 @@ pub const Model = struct {
+         m.f_unpack_logits_bf16 = try m.m_glue.function("ergo_unpack_logits_bf16");
+         m.f_attn_build_groups = try m.m_attn.function("ergo_attn_build_groups");
+         m.f_attn_decode_tc = try m.m_attn.function(if (m.kv5) "ergo_attn_decode_q5_tc" else "ergo_attn_decode_fp8_tc");
++        m.f_attn_decode_tc_qf16 = try m.m_attn.function("ergo_attn_decode_q5_tc_qf16");
+         m.f_attn_verify_tc = try m.m_attn.function(if (m.kv5) "ergo_attn_verify_q5_tc" else "ergo_attn_verify_fp8_tc");
+         m.f_attn_verify_tc_b10 = try m.m_attn.function(if (m.kv5) "ergo_attn_verify_q5_tc_b10" else "ergo_attn_verify_fp8_tc_b10");
+         m.f_attn_verify_tc_b10_bf16po = try m.m_attn.function(if (m.kv5) "ergo_attn_verify_q5_tc_b10_bf16po" else "ergo_attn_verify_fp8_tc_b10_bf16po");
++        m.f_attn_verify_tc_b10_qfp8 = try m.m_attn.function("ergo_attn_verify_q5_tc_b10_qfp8");
++        m.f_attn_verify_tc_b10_bf16po_qfp8 = try m.m_attn.function("ergo_attn_verify_q5_tc_b10_bf16po_qfp8");
+         m.f_compact_kv = try m.m_attn.function(if (m.kv5) "ergo_compact_kv_q5" else "ergo_compact_kv_fp8");
+         m.f_attn_merge = try m.m_attn.function("ergo_attn_merge");
+         m.f_attn_merge_bf16 = try m.m_attn.function("ergo_attn_merge_bf16");
+@@ -6440,6 +6452,8 @@ pub const Model = struct {
+                 prev_mb1_hstripe = false;
+             }
+ 
++            const q5_hoist_b10 = m.kv5 and m.q5_qhoist and prefill_slot == null and rows >= 2 and attn_mode_kind == 1;
++            const q5_hoist_dec = m.kv5 and m.q5_qhoist and prefill_slot == null and !(rows >= 2 and attn_mode_kind != 2);
+             if (do_prof) try pev[0].record(s);
+             if (prefill_slot != null and m.canPrefillW8A8(L.wqkv, rows, qkv_dim, H, 160 * 1024 * 1024)) {
+                 const rows_pad = (rows + 3) & ~@as(usize, 3);
+@@ -6536,7 +6550,8 @@ pub const Model = struct {
+                     a.add(ci(if (L.is_local) 1 else 0));
+                     a.add(if (L.is_local) @as(f32, 0.0) else qk_scale);
+                     a.add(cfg.rms_eps);
+-                    try cuda.launch.launch(m.f_qk_rope_kv, .{ .grid = .{ .x = u(v.n_heads + 2 * v.n_kv_heads), .y = u(rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    const f_qk = if (q5_hoist_b10) m.f_qk_rope_kv_qfp8 else if (q5_hoist_dec) m.f_qk_rope_kv_qf16 else m.f_qk_rope_kv;
++                    try cuda.launch.launch(f_qk, .{ .grid = .{ .x = u(v.n_heads + 2 * v.n_kv_heads), .y = u(rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+                 }
+             }
+             if (do_prof) try pev[2].record(s);
+@@ -6596,7 +6611,12 @@ pub const Model = struct {
+                     a.add(local_scale);
+                     const max_attn_grps: usize = if (!attn_is_multi) 1 else if (attn_bucket >= 1) @min(rows, @as(usize, attn_grp_tag)) else @min(rows, m.slots);
+                     const use_b10 = (attn_mode_kind == 1);
+-                    const vf = if (use_bf16_po) m.f_attn_verify_tc_b10_bf16po else if (use_b10) m.f_attn_verify_tc_b10 else m.f_attn_verify_tc;
++                    const vf = if (use_bf16_po)
++                        (if (q5_hoist_b10) m.f_attn_verify_tc_b10_bf16po_qfp8 else m.f_attn_verify_tc_b10_bf16po)
++                    else if (use_b10)
++                        (if (q5_hoist_b10) m.f_attn_verify_tc_b10_qfp8 else m.f_attn_verify_tc_b10)
++                    else
++                        m.f_attn_verify_tc;
+                     const vblk: u32 = if (use_b10) 160 else 256;
+                     try cuda.launch.launch(vf, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(max_attn_grps), .z = u(nch) }, .block = .{ .x = vblk, .y = 1, .z = 1 } }, s, &a);
+                 } else {
+@@ -6620,7 +6640,8 @@ pub const Model = struct {
+                     a.add(ci(ck));
+                     a.add(ci(nch));
+                     a.add(local_scale);
+-                    try cuda.launch.launch(m.f_attn_decode_tc, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(rows), .z = u(nch) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    const df = if (q5_hoist_dec) m.f_attn_decode_tc_qf16 else m.f_attn_decode_tc;
++                    try cuda.launch.launch(df, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(rows), .z = u(nch) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+                 }
+                 {
+                     var a: Args = .{};
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 5bfaa445..2d05cd64 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -125,6 +125,12 @@ pub const Lanes = struct {
+     nshared: usize = 0,
+     draft_ms: f64 = 8.0,
+     shared_draft_ms: f64 = 8.0,
++    draft_k_ms: [4][3]f64 = .{
++        .{ 5.1, 5.5, 6.5 },
++        .{ 5.7, 6.4, 6.6 },
++        .{ 6.0, 6.7, 7.0 },
++        .{ 6.2, 7.0, 7.2 },
++    },
+     conf_log: bool = false,
+     conf_cal: bool = false,
+     conf_cal_greedy: bool = false,
+@@ -654,60 +660,51 @@ pub const Lanes = struct {
+                     }
+                 }
+             }
+-            for (1..max_s_time + 1) |ns| {
+-                for (0..4) |_| try e.draft(ds_toks[0..ns], ds_pos64[0..ns], ds_slots[0..ns], null, dspark.DRAFTS, out_tok[0 .. ns * dspark.DRAFTS], out_conf[0 .. ns * dspark.DRAFTS]);
+-                var sm: [7]f64 = undefined;
+-                for (&sm, 0..) |*mm, i| {
+-                    ds_toks[0] = @intCast(1000 + 7919 * i);
+-                    const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-                    try e.draft(ds_toks[0..ns], ds_pos64[0..ns], ds_slots[0..ns], null, dspark.DRAFTS, out_tok[0 .. ns * dspark.DRAFTS], out_conf[0 .. ns * dspark.DRAFTS]);
+-                    mm.* = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+-                }
+-                std.mem.sort(f64, &sm, {}, std.sort.asc(f64));
+-                draft_s_ms[ns - 1] = sm[sm.len / 2];
+-            }
+             var draft_k4_ms: f64 = 0.0;
+             var draft_k6_ms: f64 = 0.0;
+             var s2_k4_ms: f64 = 0.0;
+             if (e.dr.?.is_causal) {
+-                inline for (.{ .{ 4, &draft_k4_ms }, .{ 6, &draft_k6_ms } }) |pair| {
+-                    const bk = pair[0];
+-                    for (0..4) |_| try e.draft(ds_toks[0..1], ds_pos64[0..1], ds_slots[0..1], null, bk, out_tok[0..bk], out_conf[0..bk]);
+-                    var km: [9]f64 = undefined;
+-                    for (&km, 0..) |*mm, i| {
+-                        ds_toks[0] = @intCast(2000 + 7919 * i);
+-                        const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-                        try e.draft(ds_toks[0..1], ds_pos64[0..1], ds_slots[0..1], null, bk, out_tok[0..bk], out_conf[0..bk]);
+-                        mm.* = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++                const ks = [_]usize{ 4, 6, dspark.DRAFTS };
++                for (1..max_s_time + 1) |ns_k| {
++                    // Interleaved raw unclamped K={4,6,8} timings on matched tokens across S=1..4 (incl. S=3 drain!).
++                    for (ks) |bk| {
++                        for (0..3) |_| try e.draft(ds_toks[0..ns_k], ds_pos64[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
+                     }
+-                    std.mem.sort(f64, &km, {}, std.sort.asc(f64));
+-                    pair[1].* = 0.2 * (km[2] + km[3] + km[4] + km[5] + km[6]);
+-                }
+-                // R28: Monotone clamp K4 <= K6 <= K8 so transient jitter never overprices K6 above K8.
+-                if (draft_k6_ms > draft_s_ms[0]) draft_k6_ms = draft_s_ms[0];
+-                if (draft_k4_ms > draft_k6_ms) draft_k4_ms = draft_k6_ms;
+-                std.log.info("ergo dspark causal K costs (S1): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ draft_k4_ms, draft_k6_ms, draft_s_ms[0] });
+-                for ([_]usize{ 2, 4 }) |ns_k| {
+-                    if (ns_k > max_s_time) continue;
+-                    var dk4: f64 = 0.0;
+-                    var dk6: f64 = 0.0;
+-                    inline for (.{ .{ 4, &dk4 }, .{ 6, &dk6 } }) |pair| {
+-                        const bk = pair[0];
+-                        for (0..4) |_| try e.draft(ds_toks[0..ns_k], ds_pos64[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
+-                        var km: [9]f64 = undefined;
+-                        for (&km, 0..) |*mm, i| {
+-                            ds_toks[0] = @intCast(3000 + 7919 * i);
++                    var km: [3][9]f64 = undefined;
++                    for (0..9) |i| {
++                        ds_toks[0] = @intCast(2000 + 7919 * i + 131 * ns_k);
++                        for (ks, 0..) |bk, ki| {
+                             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+                             try e.draft(ds_toks[0..ns_k], ds_pos64[0..ns_k], ds_slots[0..ns_k], null, bk, out_tok[0 .. ns_k * bk], out_conf[0 .. ns_k * bk]);
+-                            mm.* = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++                            km[ki][i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+                         }
+-                        std.mem.sort(f64, &km, {}, std.sort.asc(f64));
+-                        pair[1].* = 0.2 * (km[2] + km[3] + km[4] + km[5] + km[6]);
+                     }
+-                    if (dk6 > draft_s_ms[ns_k - 1]) dk6 = draft_s_ms[ns_k - 1];
+-                    if (dk4 > dk6) dk4 = dk6;
+-                    if (ns_k == 2) s2_k4_ms = dk4;
+-                    std.log.info("ergo dspark causal K costs (S{d}): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, dk4, dk6, draft_s_ms[ns_k - 1] });
++                    for (0..3) |ki| {
++                        std.mem.sort(f64, &km[ki], {}, std.sort.asc(f64));
++                        l.draft_k_ms[ns_k - 1][ki] = 0.2 * (km[ki][2] + km[ki][3] + km[ki][4] + km[ki][5] + km[ki][6]);
++                    }
++                    draft_s_ms[ns_k - 1] = l.draft_k_ms[ns_k - 1][2];
++                    if (ns_k == 1) {
++                        draft_k4_ms = l.draft_k_ms[0][0];
++                        draft_k6_ms = l.draft_k_ms[0][1];
++                    } else if (ns_k == 2) {
++                        s2_k4_ms = l.draft_k_ms[1][0];
++                    }
++                    std.log.info("ergo dspark causal K costs (S{d}, raw): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, l.draft_k_ms[ns_k - 1][0], l.draft_k_ms[ns_k - 1][1], l.draft_k_ms[ns_k - 1][2] });
++                }
++            } else {
++                for (1..max_s_time + 1) |ns| {
++                    for (0..4) |_| try e.draft(ds_toks[0..ns], ds_pos64[0..ns], ds_slots[0..ns], null, dspark.DRAFTS, out_tok[0 .. ns * dspark.DRAFTS], out_conf[0 .. ns * dspark.DRAFTS]);
++                    var sm: [7]f64 = undefined;
++                    for (&sm, 0..) |*mm, i| {
++                        ds_toks[0] = @intCast(1000 + 7919 * i);
++                        const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++                        try e.draft(ds_toks[0..ns], ds_pos64[0..ns], ds_slots[0..ns], null, dspark.DRAFTS, out_tok[0 .. ns * dspark.DRAFTS], out_conf[0 .. ns * dspark.DRAFTS]);
++                        mm.* = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
++                    }
++                    std.mem.sort(f64, &sm, {}, std.sort.asc(f64));
++                    draft_s_ms[ns - 1] = sm[sm.len / 2];
++                    l.draft_k_ms[ns - 1] = .{ draft_s_ms[ns - 1], draft_s_ms[ns - 1], draft_s_ms[ns - 1] };
+                 }
+             }
+             l.draft_ms = if (l.adaptive_k_samp and e.dr.?.is_causal and l.ak_c1 and draft_k4_ms > 0.0 and draft_k6_ms > 0.0)
+@@ -742,7 +739,7 @@ pub const Lanes = struct {
+                     idx += 1;
+                 }
+             }
+-            const measured = try l.timeForward(io, rows[0..n], 2, 9, &rng, V);
++            const measured = try l.timeForward(io, rows[0..n], 3, 11, &rng, V);
+             const ms = @max(prev_sh * 0.98, measured);
+             prev_sh = ms;
+             l.shared[l.nshared] = .{ .width = @intCast(n), .ms = ms };

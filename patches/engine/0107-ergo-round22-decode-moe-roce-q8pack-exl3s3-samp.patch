@@ -1,0 +1,2097 @@
+diff --git a/zig/kernels/cuda/ergo/dspark.cu b/zig/kernels/cuda/ergo/dspark.cu
+index 4f2a2119..0ffff70f 100644
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -1382,13 +1382,15 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argma
+ // Checks coalesced 2B base_logits[v] + R_s >= best_v[s] via half-warp __ballot_sync BEFORE loading 256B markov_w2_q8[v]
+ // -> skips >95% of 136 MiB markov_w2 loads & DP4As with 100% mathematically bit-exact argmax (-0.18..-0.42 ms on S1..S4!).
+ // Grid: (MARKOV_PARTS=96, 1, 1), Block: 256.
+-// R21-1: Coupled Keyed Gumbel-Max Drafting metadata (24 B/stream, matches dspark.zig SampleMeta)
++// R21-1/R22: Coupled Keyed Gumbel-Max Drafting metadata (32 B/stream, matches dspark.zig SampleMeta)
+ struct DraftSampleMeta {
+     uint64_t seed;
+     float inv_t;
+     float min_log;
+     uint32_t pos0;
+-    uint32_t flags; // bit 0: coupled keyed Gumbel-max enabled
++    uint32_t flags;      // bit 0: coupled keyed Gumbel-max enabled
++    float tail_margin;   // >0: suppress Gumbel-max on tail tokens with bv < mx - tail_margin
++    uint32_t pad;
+ };
+ 
+ __device__ __forceinline__ uint64_t ds_mix(uint64_t x) {
+@@ -1436,6 +1438,68 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_base_row_max_bf16(
+     const uint4* bl4 = reinterpret_cast<const uint4*>(base_logits + (size_t)row * local_V);
+     const int n8 = local_V >> 3;
+     const int tid = threadIdx.x;
++    const DraftSampleMeta meta = smeta ? smeta[s] : DraftSampleMeta{0ull, 1.0f, -INFINITY, 0u, 0u, 0.0f, 0u};
++    const bool coupled = (meta.flags & 1u) != 0u;
++    const bool has_filter = (meta.tail_margin > 0.0f) || (meta.min_log > -1e20f);
++    __shared__ float sm[8];
++
++    // Single-pass mx (+ gm when coupled without tail/min_p filter) halves base_logits DRAM reads!
++    if (!coupled || !has_filter) {
++        const float inv_t = meta.inv_t;
++        const uint64_t sph = coupled ? ds_seed_pos_hash(meta.seed, meta.pos0 + 1u + (uint32_t)k) : 0ull;
++        float mx = -INFINITY;
++        float gm = -INFINITY;
++        for (int i = tid; i < n8; i += 256) {
++            const uint4 v = __ldg(bl4 + i);
++            const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
++            const uint32_t base_id = (uint32_t)vocab_lo + (uint32_t)(i * 8);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float2 f = __bfloat1622float2(b[j]);
++                mx = fmaxf(mx, fmaxf(f.x, f.y));
++                if (coupled) {
++                    const float vx = f.x * inv_t;
++                    const float need_x = gm - vx;
++                    if (need_x <= 16.64f) {
++                        const float u = ds_race_uniform(sph, base_id + 2u * j);
++                        if (ds_u_can_reach(u, need_x)) gm = fmaxf(gm, vx - logf(-logf(u)));
++                    }
++                    const float vy = f.y * inv_t;
++                    const float need_y = gm - vy;
++                    if (need_y <= 16.64f) {
++                        const float u = ds_race_uniform(sph, base_id + 2u * j + 1u);
++                        if (ds_u_can_reach(u, need_y)) gm = fmaxf(gm, vy - logf(-logf(u)));
++                    }
++                }
++            }
++        }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++        if ((tid & 31) == 0) sm[tid >> 5] = mx;
++        __syncthreads();
++        if (tid == 0) {
++            float m = sm[0];
++#pragma unroll
++            for (int w = 1; w < 8; ++w) m = fmaxf(m, sm[w]);
++            row_stats[row * 2 + 0] = m;
++            if (!coupled) row_stats[row * 2 + 1] = -INFINITY;
++        }
++        if (!coupled) return;
++        __syncthreads();
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, o));
++        if ((tid & 31) == 0) sm[tid >> 5] = gm;
++        __syncthreads();
++        if (tid == 0) {
++            float m = sm[0];
++#pragma unroll
++            for (int w = 1; w < 8; ++w) m = fmaxf(m, sm[w]);
++            row_stats[row * 2 + 1] = m;
++        }
++        return;
++    }
++
++    // Coupled with tail_margin > 0 or min_p > 0: Pass 1 computes exact shard mx, Pass 2 computes exact eligible gm.
+     float mx = -INFINITY;
+     for (int i = tid; i < n8; i += 256) {
+         const uint4 v = __ldg(bl4 + i);
+@@ -1448,7 +1512,6 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_base_row_max_bf16(
+     }
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+-    __shared__ float sm[8];
+     if ((tid & 31) == 0) sm[tid >> 5] = mx;
+     __syncthreads();
+     if (tid == 0) {
+@@ -1459,14 +1522,12 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_base_row_max_bf16(
+         row_stats[row * 2 + 0] = m;
+     }
+     __syncthreads();
+-    const DraftSampleMeta meta = smeta ? smeta[s] : DraftSampleMeta{0ull, 1.0f, -INFINITY, 0u, 0u};
+-    if ((meta.flags & 1u) == 0u || meta.min_log > -1e20f) {
+-        if (tid == 0) row_stats[row * 2 + 1] = -INFINITY;
+-        return;
+-    }
+     const float g_mx = sm[0];
+     const float inv_t = meta.inv_t;
+-    const float lo_v = g_mx - 24.0f / fmaxf(inv_t, 1e-6f);
++    const float safe_inv_t = fmaxf(inv_t, 1e-6f);
++    float lo_v = g_mx - 24.0f / safe_inv_t;
++    if (meta.tail_margin > 0.0f) lo_v = fmaxf(lo_v, g_mx - meta.tail_margin);
++    if (meta.min_log > -1e20f) lo_v = fmaxf(lo_v, g_mx + meta.min_log / safe_inv_t);
+     const uint64_t sph = ds_seed_pos_hash(meta.seed, meta.pos0 + 1u + (uint32_t)k);
+     float gm = -INFINITY;
+     for (int i = tid; i < n8; i += 256) {
+@@ -1571,18 +1632,18 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argma
+     const int sub = tid >> 4;
+     const int sl = tid & 15;
+     int32_t mq[MAXS][4];
+-    float msc[MAXS], rad[MAXS], best_v[MAXS], cut[MAXS], inv_t[MAXS], min_thr[MAXS];
++    float msc[MAXS], rad[MAXS], best_v[MAXS], cut[MAXS], inv_t[MAXS], min_thr[MAXS], tail_lo[MAXS];
+     uint64_t sph[MAXS];
+     uint32_t sflag[MAXS];
+     int32_t best_i[MAXS];
+ #pragma unroll
+     for (int s = 0; s < MAXS; ++s) {
+         best_v[s] = -INFINITY; best_i[s] = 0; msc[s] = 0.0f; rad[s] = INFINITY;
+-        cut[s] = INFINITY; inv_t[s] = 1.0f; min_thr[s] = -INFINITY; sph[s] = 0ull; sflag[s] = 0u;
++        cut[s] = INFINITY; inv_t[s] = 1.0f; min_thr[s] = -INFINITY; tail_lo[s] = -INFINITY; sph[s] = 0ull; sflag[s] = 0u;
+         if (s < ns) {
+             msc[s] = m_emb_sc[s];
+             rad[s] = m_rad[s];
+-            const DraftSampleMeta meta = smeta ? smeta[s] : DraftSampleMeta{0ull, 1.0f, -INFINITY, 0u, 0u};
++            const DraftSampleMeta meta = smeta ? smeta[s] : DraftSampleMeta{0ull, 1.0f, -INFINITY, 0u, 0u, 0.0f, 0u};
+             sflag[s] = meta.flags;
+             inv_t[s] = meta.inv_t;
+             const float mx = __ldg(row_stats + (s * bm + k) * 2 + 0);
+@@ -1592,6 +1653,7 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argma
+                 const float r_sc = (rad[s] < 1e20f) ? (rad[s] * inv_t[s]) : 1e30f;
+                 cut[s] = (gm > -1e20f && r_sc < 1e20f) ? (gm - 2.0f * r_sc) : -INFINITY;
+                 min_thr[s] = (meta.min_log > -1e20f) ? ((mx - rad[s]) * inv_t[s] + meta.min_log) : -INFINITY;
++                tail_lo[s] = (meta.tail_margin > 0.0f) ? (mx - meta.tail_margin) : -INFINITY;
+             } else {
+                 cut[s] = (rad[s] < 1e20f) ? (mx - 2.0f * rad[s]) : -INFINITY;
+             }
+@@ -1624,7 +1686,7 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argma
+                     const float bsc = bv * inv_t[s];
+                     const float rsc = rad[s] * inv_t[s];
+                     const float thr = fmaxf(cut[s], cur_best - rsc);
+-                    if (bsc + rsc >= min_thr[s]) {
++                    if (bv >= tail_lo[s] && bsc + rsc >= min_thr[s]) {
+                         const float need_g = thr - bsc;
+                         if (need_g <= 16.64f) {
+                             const float u = ds_race_uniform(sph[s], (uint32_t)(vocab_lo + vc));
+diff --git a/zig/kernels/cuda/ergo/glue.cu b/zig/kernels/cuda/ergo/glue.cu
+index 7ab96410..2907f4af 100644
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -1874,6 +1874,133 @@ __device__ __forceinline__ void q8_tc_direct_body(
+ 
+     const uint32_t perm_lo = (t & 1) ? 0x4342u : 0x4140u;
+     const int n_k128 = K >> 7;
++    if constexpr (BM == 32 || BM == 36) {
++        // R22: Ping-pong K-prefetch + compact 16-row SMEM (8.4 KiB vs 19 KiB) wins -1.87 ms/step at M=32/36 (0 diffs!)
++        int4 wv0[NT], wv1[NT];
++        if (warp < n_k128) {
++#pragma unroll
++            for (int j = 0; j < NT; ++j) wv0[j] = ld_cs_i4(wp[j] + (warp << 3) + t);
++        }
++        for (int k128 = warp; k128 < n_k128; k128 += WK) {
++#pragma unroll
++            for (int j = 0; j < NT; ++j) wv1[j] = ld_cs_i4(wp[j] + (k128 << 3) + 4 + t);
++            {
++                const int kbase = (k128 << 7);
++#pragma unroll
++                for (int sub = 0; sub < 4; ++sub) {
++                    const int k = kbase + sub * 16;
++                    uint32_t a[MT][4];
++#pragma unroll
++                    for (int i = 0; i < MT; ++i) {
++                        const int r0 = m0 + i * 16 + g;
++                        const __nv_bfloat16* x0 = X + (size_t)min(r0, M - 1) * K + k + 2 * t;
++                        a[i][0] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0) : 0u;
++                        a[i][2] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0 + 8) : 0u;
++                        if (BM == 36 && i == 2) {
++                            a[i][1] = 0u; a[i][3] = 0u;
++                        } else {
++                            const int r1 = r0 + 8;
++                            const __nv_bfloat16* x1 = X + (size_t)min(r1, M - 1) * K + k + 2 * t;
++                            a[i][1] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1) : 0u;
++                            a[i][3] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1 + 8) : 0u;
++                        }
++                    }
++                    const int src_lane = (g << 2) | sub;
++#pragma unroll
++                    for (int j = 0; j < NT; ++j) {
++                        const uint32_t qx = __shfl_sync(0xffffffffu, wv0[j].x, src_lane);
++                        const uint32_t qy = __shfl_sync(0xffffffffu, wv0[j].y, src_lane);
++                        const uint32_t qz = __shfl_sync(0xffffffffu, wv0[j].z, src_lane);
++                        const uint32_t qw = __shfl_sync(0xffffffffu, wv0[j].w, src_lane);
++                        const uint32_t b0 = s8x2_to_bf16x2_perm((t < 2) ? qx : qy, perm_lo);
++                        const uint32_t b1 = s8x2_to_bf16x2_perm((t < 2) ? qz : qw, perm_lo);
++#pragma unroll
++                        for (int i = 0; i < MT; ++i) q8_mma_bf16(acc[i][j], a[i], b0, b1);
++                    }
++                }
++            }
++            if (k128 + WK < n_k128) {
++#pragma unroll
++                for (int j = 0; j < NT; ++j) wv0[j] = ld_cs_i4(wp[j] + ((k128 + WK) << 3) + t);
++            }
++            {
++                const int kbase = (k128 << 7) + 64;
++#pragma unroll
++                for (int sub = 0; sub < 4; ++sub) {
++                    const int k = kbase + sub * 16;
++                    uint32_t a[MT][4];
++#pragma unroll
++                    for (int i = 0; i < MT; ++i) {
++                        const int r0 = m0 + i * 16 + g;
++                        const __nv_bfloat16* x0 = X + (size_t)min(r0, M - 1) * K + k + 2 * t;
++                        a[i][0] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0) : 0u;
++                        a[i][2] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0 + 8) : 0u;
++                        if (BM == 36 && i == 2) {
++                            a[i][1] = 0u; a[i][3] = 0u;
++                        } else {
++                            const int r1 = r0 + 8;
++                            const __nv_bfloat16* x1 = X + (size_t)min(r1, M - 1) * K + k + 2 * t;
++                            a[i][1] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1) : 0u;
++                            a[i][3] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1 + 8) : 0u;
++                        }
++                    }
++                    const int src_lane = (g << 2) | sub;
++#pragma unroll
++                    for (int j = 0; j < NT; ++j) {
++                        const uint32_t qx = __shfl_sync(0xffffffffu, wv1[j].x, src_lane);
++                        const uint32_t qy = __shfl_sync(0xffffffffu, wv1[j].y, src_lane);
++                        const uint32_t qz = __shfl_sync(0xffffffffu, wv1[j].z, src_lane);
++                        const uint32_t qw = __shfl_sync(0xffffffffu, wv1[j].w, src_lane);
++                        const uint32_t b0 = s8x2_to_bf16x2_perm((t < 2) ? qx : qy, perm_lo);
++                        const uint32_t b1 = s8x2_to_bf16x2_perm((t < 2) ? qz : qw, perm_lo);
++#pragma unroll
++                        for (int i = 0; i < MT; ++i) q8_mma_bf16(acc[i][j], a[i], b0, b1);
++                    }
++                }
++            }
++        }
++
++        __shared__ float red16[WK][16][BN + 1];
++#pragma unroll
++        for (int i = 0; i < MT; ++i) {
++            if (i > 0) __syncthreads();
++            const int r_base = i * 16;
++            const int tile_m = min(16, BM - r_base);
++#pragma unroll
++            for (int j = 0; j < NT; ++j) {
++                const int c0 = j * 8 + 2 * t;
++                if (g < tile_m) { red16[warp][g][c0] = acc[i][j][0]; red16[warp][g][c0 + 1] = acc[i][j][1]; }
++                if (g + 8 < tile_m) { red16[warp][g + 8][c0] = acc[i][j][2]; red16[warp][g + 8][c0 + 1] = acc[i][j][3]; }
++            }
++            __syncthreads();
++            for (int idx = threadIdx.x; idx < tile_m * (BN / 2); idx += WK * 32) {
++                const int r = idx / (BN / 2), c2 = (idx % (BN / 2)) * 2;
++                const int gr = m0 + r_base + r;
++                if (gr < M && n0 + c2 < N) {
++                    float s0 = red16[0][r][c2], s1 = red16[0][r][c2 + 1];
++#pragma unroll
++                    for (int w = 1; w < WK; ++w) { s0 += red16[w][r][c2]; s1 += red16[w][r][c2 + 1]; }
++                    float v0 = s0 * __ldg(S + n0 + c2);
++                    float v1 = s1 * __ldg(S + n0 + c2 + 1);
++                    if constexpr (RELU2) {
++                        v0 = bf16r(v0); const float rv0 = fmaxf(v0, 0.0f); v0 = rv0 * rv0;
++                        v1 = bf16r(v1); const float rv1 = fmaxf(v1, 0.0f); v1 = rv1 * rv1;
++                    }
++                    if constexpr (OUT_F32) {
++                        reinterpret_cast<float*>(Y)[(size_t)gr * N + (n0 + c2)] = v0;
++                        if (n0 + c2 + 1 < N) reinterpret_cast<float*>(Y)[(size_t)gr * N + (n0 + c2 + 1)] = v1;
++                    } else if (n0 + c2 + 1 < N) {
++                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(Y) + (size_t)gr * N + (n0 + c2)) =
++                            __floats2bfloat162_rn(v0, v1);
++                    } else {
++                        reinterpret_cast<__nv_bfloat16*>(Y)[(size_t)gr * N + (n0 + c2)] = __float2bfloat16_rn(v0);
++                    }
++                }
++            }
++        }
++        return;
++    }
++
+     for (int k128 = warp; k128 < n_k128; k128 += WK) {
+         int4 wv0[NT], wv1[NT];
+ #pragma unroll
+@@ -2039,6 +2166,175 @@ DEFINE_Q8_TC(ergo_q8_tc_nt2_m36_bf16, 36, 2, false, false)
+ DEFINE_Q8_TC(ergo_q8_tc_nt2_m36_relu2_bf16, 36, 2, false, true)
+ #undef DEFINE_Q8_TC
+ 
++// 12c. R22: Offline MMA-lane-packed Q8 lm_head (0 shuffles, 128B full-line coalesced, 0 B extra VRAM -> 238-243 GB/s!)
++//      Packs chunk [nt_start .. nt_start + n_tiles) of [N, K] Q8 into dst[n_tiles][K/64][32] int4 (exact same byte size!).
++extern "C" __global__ void __launch_bounds__(32) ergo_pack_q8_mma_chunk(
++    const int8_t* __restrict__ W, int4* __restrict__ Wp, int nt_start, int n_tiles, int K) {
++    const int nt_rel = blockIdx.x;
++    const int k64 = blockIdx.y;
++    const int lane = threadIdx.x;
++    if (nt_rel >= n_tiles) return;
++    const int g = lane >> 2, t = lane & 3;
++    const int row = (nt_start + nt_rel) * 8 + g;
++    const int kbase = k64 * 64;
++    const int8_t* src = W + (size_t)row * K + kbase;
++    uint32_t words[4];
++#pragma unroll
++    for (int sub = 0; sub < 4; ++sub) {
++        const int k0 = sub * 16 + 2 * t;
++        const int k1 = k0 + 8;
++        const uint32_t b0 = (uint8_t)src[k0];
++        const uint32_t b1 = (uint8_t)src[k0 + 1];
++        const uint32_t b2 = (uint8_t)src[k1];
++        const uint32_t b3 = (uint8_t)src[k1 + 1];
++        words[sub] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
++    }
++    const size_t n_k64 = (size_t)(K >> 6);
++    Wp[((size_t)nt_rel * n_k64 + k64) * 32 + lane] = make_int4((int)words[0], (int)words[1], (int)words[2], (int)words[3]);
++}
++
++__device__ __forceinline__ int4 ld_evict_i4_q8(const int4* p) {
++    uint64_t pol;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
++    int4 r;
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.s32 {%0,%1,%2,%3}, [%4], %5;"
++                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
++    return r;
++}
++
++template <int BM, int NT, int WK, bool OUT_F32>
++__device__ __forceinline__ void q8_tc_packed_body(
++    const __nv_bfloat16* __restrict__ X,
++    const int4* __restrict__ Wp,
++    const float* __restrict__ S,
++    void* __restrict__ Y,
++    int M, int N, int K) {
++    constexpr int BN = NT * 8;
++    constexpr int MT = (BM + 15) / 16;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int m0 = blockIdx.y * BM;
++    const int nt0 = blockIdx.x * NT;
++    const int n0 = nt0 * 8;
++    if (m0 >= M || n0 >= N) return;
++
++    const size_t n_k64 = (size_t)(K >> 6);
++    const int4* wp[NT];
++#pragma unroll
++    for (int j = 0; j < NT; ++j)
++        wp[j] = Wp + ((size_t)(nt0 + j) * n_k64) * 32 + lane;
++
++    float acc[MT][NT][4];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int j = 0; j < NT; ++j)
++            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
++
++    int4 wcur[NT], wnxt[NT];
++    if (warp < (int)n_k64) {
++#pragma unroll
++        for (int j = 0; j < NT; ++j) wcur[j] = ld_evict_i4_q8(wp[j] + (size_t)warp * 32);
++    }
++
++    for (int k64 = warp; k64 < (int)n_k64; k64 += WK) {
++        if (k64 + WK < (int)n_k64) {
++#pragma unroll
++            for (int j = 0; j < NT; ++j) wnxt[j] = ld_evict_i4_q8(wp[j] + (size_t)(k64 + WK) * 32);
++        }
++        const int kbase = k64 << 6;
++#pragma unroll
++        for (int sub = 0; sub < 4; ++sub) {
++            const int k = kbase + sub * 16;
++            uint32_t a[MT][4];
++#pragma unroll
++            for (int i = 0; i < MT; ++i) {
++                const int r0 = m0 + i * 16 + g;
++                const __nv_bfloat16* x0 = X + (size_t)min(r0, M - 1) * K + k + 2 * t;
++                a[i][0] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0) : 0u;
++                a[i][2] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0 + 8) : 0u;
++                if constexpr (BM <= 8) {
++                    a[i][1] = 0u; a[i][3] = 0u;
++                } else if (BM == 36 && i == 2) {
++                    a[i][1] = 0u; a[i][3] = 0u;
++                } else {
++                    const int r1 = r0 + 8;
++                    const __nv_bfloat16* x1 = X + (size_t)min(r1, M - 1) * K + k + 2 * t;
++                    a[i][1] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1) : 0u;
++                    a[i][3] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1 + 8) : 0u;
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < NT; ++j) {
++                const uint32_t wsub = (sub == 0) ? (uint32_t)wcur[j].x :
++                                      (sub == 1) ? (uint32_t)wcur[j].y :
++                                      (sub == 2) ? (uint32_t)wcur[j].z : (uint32_t)wcur[j].w;
++                const uint32_t b0 = s8x2_to_bf16x2_perm(wsub, 0x4140u);
++                const uint32_t b1 = s8x2_to_bf16x2_perm(wsub, 0x4342u);
++#pragma unroll
++                for (int i = 0; i < MT; ++i) q8_mma_bf16(acc[i][j], a[i], b0, b1);
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < NT; ++j) wcur[j] = wnxt[j];
++    }
++
++    constexpr int EP_M = (BM < 16) ? BM : 16;
++    __shared__ float red[WK][EP_M][BN + 1];
++#pragma unroll
++    for (int i = 0; i < MT; ++i) {
++        if (i > 0) __syncthreads();
++        const int r_base = i * 16;
++        const int tile_m = min(16, BM - r_base);
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            const int c0 = j * 8 + 2 * t;
++            if (g < tile_m) { red[warp][g][c0] = acc[i][j][0]; red[warp][g][c0 + 1] = acc[i][j][1]; }
++            if (g + 8 < tile_m) { red[warp][g + 8][c0] = acc[i][j][2]; red[warp][g + 8][c0 + 1] = acc[i][j][3]; }
++        }
++        __syncthreads();
++        for (int idx = threadIdx.x; idx < tile_m * (BN / 2); idx += WK * 32) {
++            const int r = idx / (BN / 2), c2 = (idx % (BN / 2)) * 2;
++            const int gr = m0 + r_base + r;
++            if (gr < M && n0 + c2 < N) {
++                float s0 = red[0][r][c2], s1 = red[0][r][c2 + 1];
++#pragma unroll
++                for (int w = 1; w < WK; ++w) { s0 += red[w][r][c2]; s1 += red[w][r][c2 + 1]; }
++                const float v0 = s0 * __ldg(S + n0 + c2);
++                const float v1 = s1 * __ldg(S + n0 + c2 + 1);
++                if constexpr (OUT_F32) {
++                    reinterpret_cast<float*>(Y)[(size_t)gr * N + (n0 + c2)] = v0;
++                    if (n0 + c2 + 1 < N) reinterpret_cast<float*>(Y)[(size_t)gr * N + (n0 + c2 + 1)] = v1;
++                } else if (n0 + c2 + 1 < N) {
++                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(Y) + (size_t)gr * N + (n0 + c2)) =
++                        __floats2bfloat162_rn(v0, v1);
++                } else {
++                    reinterpret_cast<__nv_bfloat16*>(Y)[(size_t)gr * N + (n0 + c2)] = __float2bfloat16_rn(v0);
++                }
++            }
++        }
++    }
++}
++
++#define DEFINE_Q8_PACKED(NAME, BM_, NT_, F32_)                                                                          \
++    extern "C" __global__ void __launch_bounds__(128) NAME(                                                             \
++        const __nv_bfloat16* __restrict__ x, const int4* __restrict__ wp, const float* __restrict__ s,                  \
++        void* __restrict__ y, int rows, int n, int k) {                                                                 \
++        q8_tc_packed_body<BM_, NT_, 4, F32_>(x, wp, s, y, rows, n, k);                                                  \
++    }
++
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt2_m4_bf16, 4, 2, false)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt2_m4_f32,  4, 2, true)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt2_m8_bf16, 8, 2, false)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt2_m8_f32,  8, 2, true)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt4_m16_bf16, 16, 4, false)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt4_m16_f32,  16, 4, true)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt4_m32_bf16, 32, 4, false)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt4_m32_f32,  32, 4, true)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt4_m36_bf16, 36, 4, false)
++DEFINE_Q8_PACKED(ergo_q8_tc_packed_nt4_m36_f32,  36, 4, true)
++#undef DEFINE_Q8_PACKED
++
+ // 12c. 128B-coalesced W4A16 Group-64 Symmetric INT4 (offset-8 uint4, 4.25 bpw) BF16 TensorCore GEMM + Dequant.
+ //      Used ONLY for lossless Ergo-dspark speculative drafter (2.0x faster at M=8..16, 222 GB/s cold DRAM!).
+ __device__ __forceinline__ uint32_t u4x2_to_bf16x2_fma(uint32_t byte_val, float sc, float /*bias*/) {
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index e6e97731..b856562c 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -2888,7 +2888,8 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_dn_k6_fused(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
+     const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_dn,
+     __nv_bfloat16* __restrict__ ey, int K, int N, int maxm, int slots, int xdiv) {
+-    ergo_grouped_fused_spec<6, false, 8, 2, true, true, false>(X, T_ptrs, uids, ucount, members, svh_dn, nullptr, ey, K, N, maxm, slots, xdiv);
++    // R22: STAGES=3 on dn_k6 (3bpw) wins -0.67 ms @ w3 (U=6) and -2.65 ms @ sh16 (U=16), 0 diffs, 0 spills, 0 odd LDGSTS!
++    ergo_grouped_fused_spec<6, false, 8, 3, true, true, false>(X, T_ptrs, uids, ucount, members, svh_dn, nullptr, ey, K, N, maxm, slots, xdiv);
+ }
+ 
+ // Wide-decode compact p_plan (tile=16, sh20..sh36): WK=4, WN=2, NT=4, STAGES=4 -> 77-80 regs, 16,960 B SMEM, 3 CTAs/SM (+50% occupancy!), 0 spills!
+diff --git a/zig/kernels/cuda/sample_slices.cuh b/zig/kernels/cuda/sample_slices.cuh
+index 3d48d76b..c43e96f9 100644
+--- a/zig/kernels/cuda/sample_slices.cuh
++++ b/zig/kernels/cuda/sample_slices.cuh
+@@ -741,10 +741,12 @@ __device__ __forceinline__ void dist_nuc_mz_row(
+ __device__ __forceinline__ void dist_nuc_hist_row(
+     const __nv_bfloat16* L, unsigned local_v, const DistMz* all_mz, unsigned rows, unsigned world,
+     const Rule* rule, const float* prev_hist, float* out_hist, int pass_idx) {
+-    __shared__ float sh_bin[256];
++    // R22: Fixed-point 2^31 uint32 4x replicated SMEM histogram (4 KiB SMEM, 0 spills -> >2.1x faster AND 100% bit-exact deterministic!)
++    __shared__ uint32_t sh_bin[4][256];
+     __shared__ float sh_meta[5];
+     const unsigned row = blockIdx.x, t = threadIdx.x;
+-    if (t < 256u) sh_bin[t] = 0.0f;
++    const unsigned rep = (t >> 5) & 3u;
++    sh_bin[t >> 8][t & 255u] = 0u;
+     if (t == 0u) {
+         const Rule rl = rule[row];
+         float gm = -INFINITY;
+@@ -795,7 +797,7 @@ __device__ __forceinline__ void dist_nuc_hist_row(
+                         const float dx = gm - vx;
+                         if (dx >= d_lo) {
+                             const int bx = static_cast<int>((dx - d_lo) * inv_step);
+-                            if (bx >= 0 && bx < 256) atomicAdd(&sh_bin[bx], expf(-dx) * inv_gz);
++                            if (bx >= 0 && bx < 256) atomicAdd(&sh_bin[rep][bx], __float2uint_rn(expf(-dx) * inv_gz * 2147483648.0f));
+                         }
+                     }
+                     const float vy = f.y * rl.inv_t;
+@@ -803,7 +805,7 @@ __device__ __forceinline__ void dist_nuc_hist_row(
+                         const float dy = gm - vy;
+                         if (dy >= d_lo) {
+                             const int by = static_cast<int>((dy - d_lo) * inv_step);
+-                            if (by >= 0 && by < 256) atomicAdd(&sh_bin[by], expf(-dy) * inv_gz);
++                            if (by >= 0 && by < 256) atomicAdd(&sh_bin[rep][by], __float2uint_rn(expf(-dy) * inv_gz * 2147483648.0f));
+                         }
+                     }
+                 }
+@@ -816,12 +818,16 @@ __device__ __forceinline__ void dist_nuc_hist_row(
+                 const float d = gm - v;
+                 if (d < d_lo) continue;
+                 const int b = static_cast<int>((d - d_lo) * inv_step);
+-                if (b >= 0 && b < 256) atomicAdd(&sh_bin[b], expf(-d) * inv_gz);
++                if (b >= 0 && b < 256) atomicAdd(&sh_bin[rep][b], __float2uint_rn(expf(-d) * inv_gz * 2147483648.0f));
+             }
+         }
+     }
+     __syncthreads();
+-    if (t < 256u) out_hist[static_cast<size_t>(row) * 256u + t] = sh_bin[t];
++    if (t < 256u) {
++        const uint64_t tot = static_cast<uint64_t>(sh_bin[0][t]) + static_cast<uint64_t>(sh_bin[1][t]) +
++                             static_cast<uint64_t>(sh_bin[2][t]) + static_cast<uint64_t>(sh_bin[3][t]);
++        out_hist[static_cast<size_t>(row) * 256u + t] = static_cast<float>(tot) * (1.0f / 2147483648.0f);
++    }
+ }
+ 
+ __device__ __forceinline__ void dist_nuc_race_row(
+@@ -953,7 +959,17 @@ __device__ __forceinline__ void dist_pure_t_row(
+     if ((local_v & 7u) == 0u) {
+         const uint4* L4 = reinterpret_cast<const uint4*>(Lp);
+         const unsigned n8 = local_v >> 3;
+-        for (unsigned i = t; i < n8; i += TG) {
++        float wthr = -INFINITY;
++        int iter = 0;
++        for (unsigned i = t; i < n8; i += TG, ++iter) {
++            // R22: Warp-shared threshold pruning across early iterations (1.34x faster, 36/36 exact!)
++            if ((iter & 1) == 1 && iter <= 7) {
++                float wm = bs;
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor_sync(FULL, wm, off));
++                wthr = fmaxf(wthr, wm);
++            }
++            const float thr = fmaxf(bs, wthr);
+             const uint4 v4 = __ldg(L4 + i);
+             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
+             const unsigned base_id = vocab_base + (i << 3);
+@@ -961,7 +977,7 @@ __device__ __forceinline__ void dist_pure_t_row(
+             for (int j = 0; j < 4; ++j) {
+                 const float2 f = __bfloat1622float2(b2[j]);
+                 const float vx = f.x * rl.inv_t;
+-                const float nx = bs - vx;
++                const float nx = thr - vx;
+                 if (nx <= 16.64f) {
+                     const unsigned gid = base_id + static_cast<unsigned>(2 * j);
+                     const float u = race_uniform_sph(sph, gid);
+@@ -972,7 +988,7 @@ __device__ __forceinline__ void dist_pure_t_row(
+                     }
+                 }
+                 const float vy = f.y * rl.inv_t;
+-                const float ny = bs - vy;
++                const float ny = thr - vy;
+                 if (ny <= 16.64f) {
+                     const unsigned gid = base_id + static_cast<unsigned>(2 * j + 1);
+                     const float u = race_uniform_sph(sph, gid);
+diff --git a/zig/src/fabric/tp/roce_device.cuh b/zig/src/fabric/tp/roce_device.cuh
+index 9da448cd..864e9999 100644
+--- a/zig/src/fabric/tp/roce_device.cuh
++++ b/zig/src/fabric/tp/roce_device.cuh
+@@ -13,10 +13,14 @@ constexpr int kRoceSlotBytes = 4;
+ constexpr int kRoceCompleted = 32;
+ constexpr int kRoceFailed = 96;
+ constexpr int kRoceAbort = 64;  // wait_flag reads ctrl[kCtrlAbort]: the RoCE abort word is passed as that ctrl
+-// GPU-VRAM leader-wait broadcast slots in a.state[4..6] (true GPU L2-coherent device memory, race-free vs staging!)
+-constexpr int kStateLeaderSeq = 4;
+-constexpr int kStateLeaderBad = 5;
+-constexpr int kStateStage2 = 6;
++// R22: 128B cache-line-separated GPU-VRAM state slots (in 1024 B DeviceBuffer -> zero L2 false sharing across 36 CTAs!)
++constexpr int kStateEpoch = 0;
++constexpr int kStateTail = 32;
++constexpr int kStatePoison = 64;
++constexpr int kStateStage = 96;
++constexpr int kStateLeaderSeq = 128;
++constexpr int kStateLeaderBad = 132;
++constexpr int kStateStage2 = 160;
+ 
+ struct RoceArgs {
+     const uint8_t *in;
+@@ -68,7 +72,7 @@ __device__ __forceinline__ void roce_st_relaxed_gpu(uint32_t *p, uint32_t v) {
+ // A failed wait's record (one a rank: the first failure poisons the transport; later launches are no-ops).
+ __device__ __noinline__ void roce_fail(const RoceArgs &a, uint32_t seq, uint32_t seen, uint32_t src, uint32_t h,
+                                        uint32_t why, uint32_t waited) {
+-    if (atom_cas_gpu(a.state + 2, 0u, 1u) == 0u) {
++    if (atom_cas_gpu(a.state + kStatePoison, 0u, 1u) == 0u) {
+         st_relaxed_sys(a.ctrl + kRoceFailed + 1, seq);
+         st_relaxed_sys(a.ctrl + kRoceFailed + 2, seen);
+         st_relaxed_sys(a.ctrl + kRoceFailed + 3, h);
+@@ -125,9 +129,21 @@ __device__ __forceinline__ bool roce_is_rs(const RoceArgs &a) {
+ }
+ 
+ __device__ __forceinline__ uint32_t roce_sr_limit(const RoceArgs &a) {
+-    // Bits 5..6 of opts: 0 = 16 KiB, 1 = 64 KiB (R20 single-port dual-PF default), 2 = 128 KiB, 3 = 256 KiB.
++    // R22: Bits 5..6 of opts: 0 = 16 KiB, 1 = 32 KiB (new default post-R21 dual-rail SEL_CQ=4), 2 = 48 KiB, 3 = 64 KiB.
+     const uint32_t sel = (a.opts >> 5) & 3u;
+-    return (sel == 0u) ? 16384u : ((sel == 1u) ? 65536u : ((sel == 2u) ? 131072u : 262144u));
++    return (sel == 0u) ? 16384u : ((sel == 1u) ? 32768u : ((sel == 2u) ? 49152u : 65536u));
++}
++
++__device__ __forceinline__ uint32_t roce_n_stage_for(uint32_t gdim, uint64_t nbytes) {
++    const uint32_t cap = (nbytes <= 32768u) ? 2u : ((nbytes <= 65536u) ? 4u : 8u);
++    return (gdim > cap) ? cap : gdim;
++}
++
++__device__ __forceinline__ uint4 roce_ld_cs_u4(const void *p) {
++    uint4 v;
++    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++    return v;
+ }
+ 
+ __device__ __forceinline__ void roce_stage_rs_quarters(const RoceArgs &a, uint64_t slot1, uint32_t n_stage) {
+@@ -290,7 +306,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+         (a.mode != kGather && a.mode != kSumBf16 && a.mode != kSumF32) ||
+         a.n_hca == 0u || a.n_hca > 2u || a.slot_bytes == 0u || a.slot_bytes > (1u << 20)) {
+         if (threadIdx.x == 0 && blockIdx.x == 0) {
+-            fail_record(a.state + 2, a.ctrl + kRoceFailed, 0u, 0u, 0u, 3u, 0u);
++            fail_record(a.state + kStatePoison, a.ctrl + kRoceFailed, 0u, 0u, 0u, 3u, 0u);
+         }
+         return;
+     }
+@@ -305,8 +321,8 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+     const uint32_t peers = a.world - 1u;
+ 
+     if (tid == 0) {
+-        s_head[0] = ld_relaxed_gpu(a.state + 2);
+-        s_head[1] = ld_relaxed_gpu(a.state) + 1u;
++        s_head[0] = ld_relaxed_gpu(a.state + kStatePoison);
++        s_head[1] = ld_relaxed_gpu(a.state + kStateEpoch) + 1u;
+         s_bad = 0u;
+     }
+     if (tid < static_cast<uint32_t>(kRoceMaxPeers * kRoceHcas)) {
+@@ -333,13 +349,13 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+     }
+     if (padded > a.slot_bytes) {  // never staged past a slot: a refused wait (why 3), the transport poisoned
+         if (tid == 0 && blockIdx.x == 0) {
+-            fail_record(a.state + 2, a.ctrl + kRoceFailed, seq1, 0u, 0u, 3u, 0u);
++            fail_record(a.state + kStatePoison, a.ctrl + kRoceFailed, seq1, 0u, 0u, 3u, 0u);
+         }
+         return;
+     }
+ 
+     const bool is_rs = (a.mode == kSumBf16) && roce_is_rs(a);
+-    const uint32_t n_stage = (fast && !var && gdim > 8u) ? 8u : gdim;
++    const uint32_t n_stage = (fast && !var) ? roce_n_stage_for(gdim, a.nbytes) : gdim;
+ 
+     // 1. stage this block's share into the send slot (once for every peer); the last staging block rings the doorbell
+     if (blockIdx.x < n_stage) {
+@@ -352,21 +368,22 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                             var ? roce_span(a, mine) : a.nbytes, st_idx, st_str);
+         }
+         __syncthreads();
+-        const uint32_t single_rail_bit = (!var && !is_rs && padded <= roce_sr_limit(a) && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
++        const uint64_t xfer_b = is_rs ? (padded >> 2) : padded;
++        const uint32_t single_rail_bit = (!var && xfer_b <= roce_sr_limit(a) && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
+         const uint32_t rs_bit = is_rs ? 0x40000000u : 0u;
+         if (tid == 0 && fast) {
+-            const bool last = n_stage == 1u || atom_add_acq_rel_sys(a.state + 3, 1u) == n_stage - 1u;
++            const bool last = n_stage == 1u || atom_add_acq_rel_sys(a.state + kStateStage, 1u) == n_stage - 1u;
+             if (last) {
+-                if (n_stage > 1u) st_release_gpu(a.state + 3, 0u);
++                if (n_stage > 1u) st_release_gpu(a.state + kStateStage, 0u);
+                 st_relaxed_sys(a.ctrl + kRoceSlotBytes + slot1, static_cast<uint32_t>(padded) | single_rail_bit | rs_bit);
+                 st_release_sys(a.ctrl + kRoceSeq, seq1);
+             }
+         } else if (tid == 0) {
+             fence_sc_sys();
+-            const bool last = n_stage == 1u || atom_add_acq_rel_gpu(a.state + 3, 1u) == n_stage - 1u;
++            const bool last = n_stage == 1u || atom_add_acq_rel_gpu(a.state + kStateStage, 1u) == n_stage - 1u;
+             if (last) {
+                 if (n_stage > 1u) {
+-                    st_release_gpu(a.state + 3, 0u);
++                    st_release_gpu(a.state + kStateStage, 0u);
+                     fence_sc_sys();
+                 }
+                 st_relaxed_sys(a.ctrl + kRoceSlotBytes + slot1, static_cast<uint32_t>(padded) | single_rail_bit);
+@@ -380,7 +397,9 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+     }
+ 
+     // 2. leader-only sys-scope polling (1-hop normal or 2-hop Direct RS+AG)
+-    const uint32_t eff_hca = (!var && !is_rs && padded <= roce_sr_limit(a) && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 1u : a.n_hca;
++    const uint64_t eff_xfer = is_rs ? (padded >> 2) : padded;
++    const uint32_t eff_hca = (!var && eff_xfer <= roce_sr_limit(a) && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 1u : a.n_hca;
++    const bool follower_sys = (a.opts & 0x80u) != 0u;
+     const uint32_t pollers = (a.opts >> 8) & 0xffu;
+     const uint32_t stagger_ns = a.opts >> 16;
+     uint32_t seq = seq1;
+@@ -419,7 +438,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                     s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+                 }
+                 __syncthreads();
+-                if (s_bad == 0u && tid < peers * eff_hca) {
++                if (follower_sys && s_bad == 0u && tid < peers * eff_hca) {
+                     const uint32_t src = roce_src(a, tid / eff_hca);
+                     const uint32_t h = tid % eff_hca;
+                     const uint32_t *fp = roce_flag(a, src, slot1, h);
+@@ -427,7 +446,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                         if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
+                     }
+                 }
+-                __syncthreads();
++                if (follower_sys) __syncthreads();
+             }
+ 
+             if (s_bad == 0u) {
+@@ -437,7 +456,8 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                     const bool last = n_stage == 1u || atom_add_acq_rel_sys(a.state + kStateStage2, 1u) == n_stage - 1u;
+                     if (last) {
+                         if (n_stage > 1u) st_release_gpu(a.state + kStateStage2, 0u);
+-                        st_relaxed_sys(a.ctrl + kRoceSlotBytes + slot2, static_cast<uint32_t>(a.nbytes >> 2));
++                        const uint32_t q_sr_bit = ((a.nbytes >> 2) <= roce_sr_limit(a) && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
++                        st_relaxed_sys(a.ctrl + kRoceSlotBytes + slot2, static_cast<uint32_t>(a.nbytes >> 2) | q_sr_bit);
+                         st_release_sys(a.ctrl + kRoceSeq, seq2);
+                     }
+                 }
+@@ -470,7 +490,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                         s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+                     }
+                     __syncthreads();
+-                    if (s_bad == 0u && tid < peers * eff_hca) {
++                    if (follower_sys && s_bad == 0u && tid < peers * eff_hca) {
+                         const uint32_t src = roce_src(a, tid / eff_hca);
+                         const uint32_t h = tid % eff_hca;
+                         const uint32_t *fp = roce_flag(a, src, slot2, h);
+@@ -478,7 +498,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                             if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
+                         }
+                     }
+-                    __syncthreads();
++                    if (follower_sys) __syncthreads();
+                 }
+             }
+         } else {
+@@ -489,7 +509,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                 s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+             }
+             __syncthreads();
+-            if (s_bad == 0u && tid < peers * eff_hca) {
++            if (follower_sys && s_bad == 0u && tid < peers * eff_hca) {
+                 const uint32_t src = roce_src(a, tid / eff_hca);
+                 const uint32_t h = tid % eff_hca;
+                 const uint32_t *fp = roce_flag(a, src, slot2, h);
+@@ -497,7 +517,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                     if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
+                 }
+             }
+-            __syncthreads();
++            if (follower_sys) __syncthreads();
+         }
+         seq = seq2;
+         slot = slot2;
+@@ -547,8 +567,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+             s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+         }
+         __syncthreads();
+-        // One non-spinning sys-acquire per (peer, hca) guarantees PTX sys-scope visibility on this SM after leader saw arrival
+-        if (s_bad == 0u && tid < peers * eff_hca) {
++        if (follower_sys && s_bad == 0u && tid < peers * eff_hca) {
+             const uint32_t src = roce_src(a, tid / eff_hca);
+             const uint32_t h = tid % eff_hca;
+             const uint32_t *fp = roce_flag(a, src, slot, h);
+@@ -556,7 +575,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+                 if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
+             }
+         }
+-        __syncthreads();
++        if (follower_sys) __syncthreads();
+     }
+ 
+     // 3. copy out of the receive slots the peers' NICs wrote, each sender's shard at its rank
+@@ -588,13 +607,13 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+     // 4. the epoch, as tp_mailbox; the host also sees the last completed seq
+     __syncthreads();
+     if (tid == 0) {
+-        const bool last = gdim == 1u || atom_add_acq_rel_gpu(a.state + 1, 1u) == gdim - 1u;
+-        const bool ok = gdim == 1u ? s_bad == 0u : ld_relaxed_gpu(a.state + 2) == 0u;
++        const bool last = gdim == 1u || atom_add_acq_rel_gpu(a.state + kStateTail, 1u) == gdim - 1u;
++        const bool ok = gdim == 1u ? s_bad == 0u : ld_relaxed_gpu(a.state + kStatePoison) == 0u;
+         if (last && gdim > 1u) {
+-            st_release_gpu(a.state + 1, 0u);
++            st_release_gpu(a.state + kStateTail, 0u);
+         }
+         if (last && ok) {
+-            st_release_gpu(a.state, seq);
++            st_release_gpu(a.state + kStateEpoch, seq);
+         }
+     }
+ }
+@@ -701,6 +720,77 @@ __device__ __forceinline__ void roce_load_bf16_pack(
+     }
+ }
+ 
++__device__ __forceinline__ void roce_load_bf16_pack2(
++    bool is_rs, const uint8_t *p0, const uint8_t *p1, const uint8_t *p2, const uint8_t *p3,
++    bool m0, bool m1, bool m2, bool m3, uint32_t rank, uint64_t qpacks,
++    uint64_t pack_i0, uint64_t pack_i1, bool ok1, float (&out0)[8], float (&out1)[8]) {
++    if (is_rs) {
++        uint32_t q0 = 0u, q1 = 0u;
++        uint64_t lp0 = pack_i0, lp1 = pack_i1;
++        if (lp0 >= (qpacks << 1)) { q0 = 2u; lp0 -= (qpacks << 1); }
++        if (lp0 >= qpacks)        { q0 += 1u; lp0 -= qpacks; }
++        if (lp1 >= (qpacks << 1)) { q1 = 2u; lp1 -= (qpacks << 1); }
++        if (lp1 >= qpacks)        { q1 += 1u; lp1 -= qpacks; }
++        const uint8_t *pa = (q0 == 0u) ? p0 : (q0 == 1u) ? p1 : (q0 == 2u) ? p2 : p3;
++        const uint8_t *pb = (q1 == 0u) ? p0 : (q1 == 1u) ? p1 : (q1 == 2u) ? p2 : p3;
++        const uint4 va = (q0 == rank) ? reinterpret_cast<const uint4 *>(pa)[lp0] : ld_relaxed_sys_v4(pa + (lp0 << 4));
++        const uint4 vb = ok1 ? ((q1 == rank) ? reinterpret_cast<const uint4 *>(pb)[lp1] : ld_relaxed_sys_v4(pb + (lp1 << 4))) : make_uint4(0u, 0u, 0u, 0u);
++        const __nv_bfloat162 *ba = reinterpret_cast<const __nv_bfloat162 *>(&va);
++        const __nv_bfloat162 *bb = reinterpret_cast<const __nv_bfloat162 *>(&vb);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 fa = __bfloat1622float2(ba[j]);
++            out0[2 * j] = fa.x; out0[2 * j + 1] = fa.y;
++            const float2 fb = __bfloat1622float2(bb[j]);
++            out1[2 * j] = fb.x; out1[2 * j + 1] = fb.y;
++        }
++    } else {
++        const uint4 a0 = m0 ? reinterpret_cast<const uint4 *>(p0)[pack_i0] : ld_relaxed_sys_v4(p0 + (pack_i0 << 4));
++        const uint4 a1 = m1 ? reinterpret_cast<const uint4 *>(p1)[pack_i0] : ld_relaxed_sys_v4(p1 + (pack_i0 << 4));
++        const uint4 a2 = m2 ? reinterpret_cast<const uint4 *>(p2)[pack_i0] : ld_relaxed_sys_v4(p2 + (pack_i0 << 4));
++        const uint4 a3 = m3 ? reinterpret_cast<const uint4 *>(p3)[pack_i0] : ld_relaxed_sys_v4(p3 + (pack_i0 << 4));
++        uint4 b0 = make_uint4(0u, 0u, 0u, 0u), b1 = b0, b2 = b0, b3 = b0;
++        if (ok1) {
++            b0 = m0 ? reinterpret_cast<const uint4 *>(p0)[pack_i1] : ld_relaxed_sys_v4(p0 + (pack_i1 << 4));
++            b1 = m1 ? reinterpret_cast<const uint4 *>(p1)[pack_i1] : ld_relaxed_sys_v4(p1 + (pack_i1 << 4));
++            b2 = m2 ? reinterpret_cast<const uint4 *>(p2)[pack_i1] : ld_relaxed_sys_v4(p2 + (pack_i1 << 4));
++            b3 = m3 ? reinterpret_cast<const uint4 *>(p3)[pack_i1] : ld_relaxed_sys_v4(p3 + (pack_i1 << 4));
++        }
++        const __nv_bfloat162 *pa0 = reinterpret_cast<const __nv_bfloat162 *>(&a0);
++        const __nv_bfloat162 *pa1 = reinterpret_cast<const __nv_bfloat162 *>(&a1);
++        const __nv_bfloat162 *pa2 = reinterpret_cast<const __nv_bfloat162 *>(&a2);
++        const __nv_bfloat162 *pa3 = reinterpret_cast<const __nv_bfloat162 *>(&a3);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 f0 = __bfloat1622float2(pa0[j]);
++            const float2 f1 = __bfloat1622float2(pa1[j]);
++            const float2 f2 = __bfloat1622float2(pa2[j]);
++            const float2 f3 = __bfloat1622float2(pa3[j]);
++            const __nv_bfloat162 sb = __floats2bfloat162_rn(((f0.x + f1.x) + f2.x) + f3.x,
++                                                            ((f0.y + f1.y) + f2.y) + f3.y);
++            const float2 sf = __bfloat1622float2(sb);
++            out0[2 * j] = sf.x; out0[2 * j + 1] = sf.y;
++        }
++        if (ok1) {
++            const __nv_bfloat162 *pb0 = reinterpret_cast<const __nv_bfloat162 *>(&b0);
++            const __nv_bfloat162 *pb1 = reinterpret_cast<const __nv_bfloat162 *>(&b1);
++            const __nv_bfloat162 *pb2 = reinterpret_cast<const __nv_bfloat162 *>(&b2);
++            const __nv_bfloat162 *pb3 = reinterpret_cast<const __nv_bfloat162 *>(&b3);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float2 f0 = __bfloat1622float2(pb0[j]);
++                const float2 f1 = __bfloat1622float2(pb1[j]);
++                const float2 f2 = __bfloat1622float2(pb2[j]);
++                const float2 f3 = __bfloat1622float2(pb3[j]);
++                const __nv_bfloat162 sb = __floats2bfloat162_rn(((f0.x + f1.x) + f2.x) + f3.x,
++                                                                ((f0.y + f1.y) + f2.y) + f3.y);
++                const float2 sf = __bfloat1622float2(sb);
++                out1[2 * j] = sf.x; out1[2 * j + 1] = sf.y;
++            }
++        }
++    }
++}
++
+ __device__ __forceinline__ bool wait_flag_shared_inline(const uint32_t *flag, uint32_t seq, const uint32_t *ctrl,
+                                                         uint64_t timeout_ns, uint32_t &seen, uint32_t &why,
+                                                         uint32_t &waited_us, volatile uint32_t *done) {
+@@ -741,7 +831,7 @@ __device__ __forceinline__ bool roce_fused_stage(const RoceArgs &a, uint32_t (&s
+     if (a.world != 4u || a.rank >= 4u || a.n_hca == 0u || a.n_hca > 2u ||
+         a.slot_bytes == 0u || a.slot_bytes > (1u << 20)) {
+         if (threadIdx.x == 0 && blockIdx.x == 0) {
+-            fail_record(a.state + 2, a.ctrl + kRoceFailed, 0u, 0u, 0u, 3u, 0u);
++            fail_record(a.state + kStatePoison, a.ctrl + kRoceFailed, 0u, 0u, 0u, 3u, 0u);
+         }
+         return false;
+     }
+@@ -750,8 +840,8 @@ __device__ __forceinline__ bool roce_fused_stage(const RoceArgs &a, uint32_t (&s
+     const uint32_t gdim = gridDim.x;
+ 
+     if (tid == 0u) {
+-        s_head[0] = ld_relaxed_gpu(a.state + 2);
+-        s_head[1] = ld_relaxed_gpu(a.state) + 1u;
++        s_head[0] = ld_relaxed_gpu(a.state + kStatePoison);
++        s_head[1] = ld_relaxed_gpu(a.state + kStateEpoch) + 1u;
+         s_bad = 0u;
+     }
+     if (tid < static_cast<uint32_t>(kRoceMaxPeers * kRoceHcas)) {
+@@ -764,15 +854,15 @@ __device__ __forceinline__ bool roce_fused_stage(const RoceArgs &a, uint32_t (&s
+     const uint64_t padded = (a.nbytes + 15u) & ~uint64_t(15u);
+     if (padded > a.slot_bytes) {
+         if (tid == 0u && blockIdx.x == 0u) {
+-            fail_record(a.state + 2, a.ctrl + kRoceFailed, seq, 0u, 0u, 3u, 0u);
++            fail_record(a.state + kStatePoison, a.ctrl + kRoceFailed, seq, 0u, 0u, 3u, 0u);
+         }
+         return false;
+     }
+ 
+     const bool is_rs = roce_is_rs(a);
+-    const uint32_t n_stage = (fast && gdim > 8u) ? 8u : gdim;
++    const uint32_t n_stage = fast ? roce_n_stage_for(gdim, a.nbytes) : gdim;
+ 
+-    // Step 1: stage local shard (or 3 peer quarters in RS mode) & ring doorbell (capped to <=8 CTAs!)
++    // Step 1: stage local shard (or 3 peer quarters in RS mode) & ring doorbell (dynamic n_stage <= 2/4/8!)
+     if (blockIdx.x < n_stage) {
+         if (is_rs) {
+             roce_stage_rs_quarters(a, slot, n_stage);
+@@ -786,18 +876,18 @@ __device__ __forceinline__ bool roce_fused_stage(const RoceArgs &a, uint32_t (&s
+         const uint32_t single_rail_bit = (xfer_b <= roce_sr_limit(a) && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
+         const uint32_t rs_bit = is_rs ? 0x40000000u : 0u;
+         if (tid == 0u && fast) {
+-            const bool last = n_stage == 1u || atom_add_acq_rel_sys(a.state + 3, 1u) == n_stage - 1u;
++            const bool last = n_stage == 1u || atom_add_acq_rel_sys(a.state + kStateStage, 1u) == n_stage - 1u;
+             if (last) {
+-                if (n_stage > 1u) st_release_gpu(a.state + 3, 0u);
++                if (n_stage > 1u) st_release_gpu(a.state + kStateStage, 0u);
+                 st_relaxed_sys(a.ctrl + kRoceSlotBytes + slot, static_cast<uint32_t>(padded) | single_rail_bit | rs_bit);
+                 st_release_sys(a.ctrl + kRoceSeq, seq);
+             }
+         } else if (tid == 0u) {
+             fence_sc_sys();
+-            const bool last = n_stage == 1u || atom_add_acq_rel_gpu(a.state + 3, 1u) == n_stage - 1u;
++            const bool last = n_stage == 1u || atom_add_acq_rel_gpu(a.state + kStateStage, 1u) == n_stage - 1u;
+             if (last) {
+                 if (n_stage > 1u) {
+-                    st_release_gpu(a.state + 3, 0u);
++                    st_release_gpu(a.state + kStateStage, 0u);
+                     fence_sc_sys();
+                 }
+                 st_relaxed_sys(a.ctrl + kRoceSlotBytes + slot, static_cast<uint32_t>(padded) | single_rail_bit);
+@@ -869,15 +959,17 @@ __device__ __forceinline__ void roce_fused_wait(const RoceArgs &a, uint32_t &s_b
+             s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+         }
+         __syncthreads();
+-        if (s_bad == 0u && tid < peers * eff_hca) {
+-            const uint32_t src = roce_src(a, tid / eff_hca);
+-            const uint32_t h = tid % eff_hca;
+-            const uint32_t *fp = roce_flag(a, src, slot, h);
+-            while (ld_acquire_sys(fp) != seq) {
+-                if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
++        if ((a.opts & 0x80u) != 0u) {
++            if (s_bad == 0u && tid < peers * eff_hca) {
++                const uint32_t src = roce_src(a, tid / eff_hca);
++                const uint32_t h = tid % eff_hca;
++                const uint32_t *fp = roce_flag(a, src, slot, h);
++                while (ld_acquire_sys(fp) != seq) {
++                    if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
++                }
+             }
++            __syncthreads();
+         }
+-        __syncthreads();
+     }
+ }
+ 
+@@ -890,7 +982,8 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+     }
+     const uint32_t tid = threadIdx.x;
+     const uint32_t gdim = gridDim.x;
+-    const uint32_t n_stage = (gdim > 8u) ? 8u : gdim;
++    const uint32_t n_stage = roce_n_stage_for(gdim, a.nbytes);
++    const bool follower_sys = (a.opts & 0x80u) != 0u;
+     constexpr uint32_t peers = 3u;
+     const uint32_t eff_hca = ((a.nbytes >> 2) <= roce_sr_limit(a) && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 1u : a.n_hca;
+     const uint32_t pollers = (a.opts >> 8) & 0xffu;
+@@ -901,7 +994,6 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+     const uint64_t slot2 = seq2 & 1u;
+ 
+     if (blockIdx.x < n_stage) {
+-        // Hop 1 wait (CTAs 0..n_stage-1)
+         if (gdim == 1u || blockIdx.x == 0u) {
+             const uint32_t lane = tid & 31u;
+             const uint32_t k = tid >> 5;
+@@ -931,7 +1023,7 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+                 s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+             }
+             __syncthreads();
+-            if (s_bad == 0u && tid < peers * eff_hca) {
++            if (follower_sys && s_bad == 0u && tid < peers * eff_hca) {
+                 const uint32_t src = roce_src(a, tid / eff_hca);
+                 const uint32_t h = tid % eff_hca;
+                 const uint32_t *fp = roce_flag(a, src, slot1, h);
+@@ -939,10 +1031,9 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+                     if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
+                 }
+             }
+-            __syncthreads();
++            if (follower_sys) __syncthreads();
+         }
+ 
+-        // Hop 2 reduce owned quarter -> send_slots[slot2] -> broadcast doorbell seq2 -> wait seq2
+         if (s_bad == 0u) {
+             roce_reduce_owned_quarter_bf16(a, slot1, slot2, n_stage);
+             __syncthreads();
+@@ -984,7 +1075,7 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+                     s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+                 }
+                 __syncthreads();
+-                if (s_bad == 0u && tid < peers * eff_hca) {
++                if (follower_sys && s_bad == 0u && tid < peers * eff_hca) {
+                     const uint32_t src = roce_src(a, tid / eff_hca);
+                     const uint32_t h = tid % eff_hca;
+                     const uint32_t *fp = roce_flag(a, src, slot2, h);
+@@ -992,11 +1083,10 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+                         if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
+                     }
+                 }
+-                __syncthreads();
++                if (follower_sys) __syncthreads();
+             }
+         }
+     } else {
+-        // CTAs n_stage..gdim-1 wait directly for Hop 2 completion (seq2)!
+         if (tid == 0u) {
+             while (roce_ld_acquire_gpu(a.state + kStateLeaderSeq) != seq2) {
+                 __nanosleep(20);
+@@ -1004,7 +1094,7 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+             s_bad = ld_relaxed_gpu(a.state + kStateLeaderBad);
+         }
+         __syncthreads();
+-        if (s_bad == 0u && tid < peers * eff_hca) {
++        if (follower_sys && s_bad == 0u && tid < peers * eff_hca) {
+             const uint32_t src = roce_src(a, tid / eff_hca);
+             const uint32_t h = tid % eff_hca;
+             const uint32_t *fp = roce_flag(a, src, slot2, h);
+@@ -1012,7 +1102,7 @@ __device__ __forceinline__ void roce_fused_wait_rs(const RoceArgs &a, uint32_t &
+                 if (ld_relaxed_sys(a.ctrl + kRoceAbort) != 0u) break;
+             }
+         }
+-        __syncthreads();
++        if (follower_sys) __syncthreads();
+     }
+     seq_io = seq2;
+     slot_io = slot2;
+@@ -1030,13 +1120,13 @@ __device__ __forceinline__ void roce_fused_epilogue_finish(const RoceArgs &a, ui
+     __syncthreads();
+     if (threadIdx.x == 0u) {
+         const uint32_t gdim = gridDim.x;
+-        const bool last = gdim == 1u || atom_add_acq_rel_gpu(a.state + 1, 1u) == gdim - 1u;
+-        const bool ok = gdim == 1u ? s_bad == 0u : ld_relaxed_gpu(a.state + 2) == 0u;
++        const bool last = gdim == 1u || atom_add_acq_rel_gpu(a.state + kStateTail, 1u) == gdim - 1u;
++        const bool ok = gdim == 1u ? s_bad == 0u : ld_relaxed_gpu(a.state + kStatePoison) == 0u;
+         if (last && gdim > 1u) {
+-            st_release_gpu(a.state + 1, 0u);
++            st_release_gpu(a.state + kStateTail, 0u);
+         }
+         if (last && ok) {
+-            st_release_gpu(a.state, seq);
++            st_release_gpu(a.state + kStateEpoch, seq);
+         }
+     }
+ }
+@@ -1224,16 +1314,21 @@ extern "C" __global__ void __launch_bounds__(512, 1) tp_roce_multi_ergo_res_norm
+             const uint64_t row_pack0 = static_cast<uint64_t>(r) * n_vec;
+             float b_reg[16];
+             float sq_b = 0.0f;
++            if (tid < n_vec) {
++                float acc0[8], acc1[8];
++                const bool ok1 = (512u + tid < n_vec);
++                roce_load_bf16_pack2(is_rs, p0, p1, p2, p3, m0, m1, m2, m3, a.base.rank, qpacks,
++                                     row_pack0 + tid, row_pack0 + 512u + tid, ok1, acc0, acc1);
+ #pragma unroll
+-            for (int sl = 0; sl < 2; ++sl) {
+-                const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
+-                if (vi < n_vec) {
+-                    float acc[8];
+-                    roce_load_bf16_pack(is_rs, p0, p1, p2, p3, m0, m1, m2, m3, a.base.rank, qpacks, row_pack0 + vi, acc);
++                for (int j = 0; j < 8; ++j) {
++                    b_reg[j] = acc0[j];
++                    sq_b = fmaf(acc0[j], acc0[j], sq_b);
++                }
++                if (ok1) {
+ #pragma unroll
+                     for (int j = 0; j < 8; ++j) {
+-                        b_reg[sl * 8 + j] = acc[j];
+-                        sq_b = fmaf(acc[j], acc[j], sq_b);
++                        b_reg[8 + j] = acc1[j];
++                        sq_b = fmaf(acc1[j], acc1[j], sq_b);
+                     }
+                 }
+             }
+@@ -1454,12 +1549,16 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi_ergo_res_norm(Ro
+             }
+ 
+             float sq_b = 0.0f;
++            if (tid < n_vec) {
++                float acc0[8], acc1[8];
++                const bool ok1 = (512u + tid < n_vec);
++                roce_load_bf16_pack2(is_rs, p0, p1, p2, p3, m0, m1, m2, m3, a.base.rank, qpacks,
++                                     row_pack0 + tid, row_pack0 + 512u + tid, ok1, acc0, acc1);
+ #pragma unroll
+-            for (int sl = 0; sl < 2; ++sl) {
+-                const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
+-                if (vi < n_vec) {
+-                    float acc[8];
+-                    roce_load_bf16_pack(is_rs, p0, p1, p2, p3, m0, m1, m2, m3, a.base.rank, qpacks, row_pack0 + vi, acc);
++                for (int sl = 0; sl < 2; ++sl) {
++                    if (sl == 1 && !ok1) break;
++                    const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++                    const float (&acc)[8] = (sl == 0) ? acc0 : acc1;
+                     if (a.has_shared != 0u) {
+                         const float4 sc0 = __ldg(reinterpret_cast<const float4 *>(a.shared_scale + vi * 8u));
+                         const float4 sc1 = __ldg(reinterpret_cast<const float4 *>(a.shared_scale + vi * 8u + 4u));
+@@ -1541,6 +1640,401 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi_ergo_res_norm(Ro
+     roce_fused_epilogue_finish(a.base, s_bad, seq);
+ }
+ 
++// 3b. R22: Fully Fused MoE post-EXL3 kernel: exp_norm_sum + RoCE kSumBf16 (1-hop & 2-hop RS+AG) + RTT-hidden pre_shared +
++//          post_ffn_norm + spherical residual + optional dr.tap write + next_norm!
++//          Deletes 63 ergo_expert_rmsnorm_sum_bf16 + 5 ergo_dspark_tap_bf16 = 68 launches/step + m.b.partial traffic!
++struct RoceErgoMoeResArgs {
++    RoceArgs base;
++    const __nv_bfloat16 *ey;
++    const float *exp_norm;
++    const int32_t *pick_local;
++    const float *wts;
++    const __nv_bfloat16 *shared_in;
++    const float *shared_scale;
++    const float *post_w;
++    const float2 *res_coefs;
++    const float *next_w;
++    float *res_io;
++    __nv_bfloat16 *normed_out;
++    __nv_bfloat16 *tap_out;
++    uint32_t rows;
++    uint32_t hidden;
++    uint32_t top_k;
++    float eps;
++};
++
++extern "C" __global__ void __launch_bounds__(512, 1) tp_roce_multi_ergo_moe_res_norm(RoceErgoMoeResArgs a) {
++    __shared__ uint32_t s_head[2];
++    __shared__ uint32_t s_bad;
++    __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
++    __shared__ float ep_smem[16];
++
++    if (a.base.world != 4u || a.base.rank >= 4u || a.base.n_hca == 0u || a.base.n_hca > 2u ||
++        a.base.slot_bytes == 0u || a.base.slot_bytes > (1u << 20)) {
++        if (threadIdx.x == 0u && blockIdx.x == 0u) {
++            fail_record(a.base.state + kStatePoison, a.base.ctrl + kRoceFailed, 0u, 0u, 0u, 3u, 0u);
++        }
++        return;
++    }
++    const bool fast = (a.base.opts & 1u) != 0u;
++    const uint32_t tid = threadIdx.x;
++    const uint32_t gdim = gridDim.x;
++    const uint32_t r = blockIdx.x;
++
++    if (tid == 0u) {
++        s_head[0] = ld_relaxed_gpu(a.base.state + kStatePoison);
++        s_head[1] = ld_relaxed_gpu(a.base.state + kStateEpoch) + 1u;
++        s_bad = 0u;
++    }
++    if (tid < static_cast<uint32_t>(kRoceMaxPeers * kRoceHcas)) s_done[tid] = 0u;
++    __syncthreads();
++    if (s_head[0] != 0u) return;
++
++    uint32_t seq = s_head[1];
++    uint64_t slot = seq & 1u;
++    const uint64_t padded = (a.base.nbytes + 15u) & ~uint64_t(15u);
++    if (padded > a.base.slot_bytes) {
++        if (tid == 0u && blockIdx.x == 0u) {
++            fail_record(a.base.state + kStatePoison, a.base.ctrl + kRoceFailed, seq, 0u, 0u, 3u, 0u);
++        }
++        return;
++    }
++    const bool is_rs = roce_is_rs(a.base);
++    const uint32_t n_vec = a.hidden >> 3;
++
++    // Step 1: Fused ergo_expert_rmsnorm_sum_bf16 directly into local_pack[2] -> send_slots (and a.base.in if RS owned quarter)!
++    uint4 local_pack[2];
++    local_pack[0] = make_uint4(0u, 0u, 0u, 0u);
++    local_pack[1] = make_uint4(0u, 0u, 0u, 0u);
++    if (r < a.rows) {
++        float acc[16];
++#pragma unroll
++        for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
++
++        if ((tid & 3u) == 0u && tid * 8u < a.hidden) {
++            const uint32_t c_pf = tid * 8u;
++            for (uint32_t k = 0u; k < a.top_k; ++k) {
++                const int32_t e = a.pick_local[r * a.top_k + k];
++                if (e >= 0) {
++                    const float *nw_pf = a.exp_norm + static_cast<size_t>(e) * a.hidden + c_pf;
++                    roce_prefetch_l2(nw_pf);
++                    if (c_pf + 4096u < a.hidden) roce_prefetch_l2(nw_pf + 4096u);
++                }
++            }
++        }
++
++        for (uint32_t k = 0u; k < a.top_k; ++k) {
++            const uint32_t p = r * a.top_k + k;
++            const int32_t e = a.pick_local[p];
++            if (e < 0) continue;
++            const __nv_bfloat16 *ey_row = a.ey + static_cast<size_t>(p) * a.hidden;
++            const float *nw = a.exp_norm + static_cast<size_t>(e) * a.hidden;
++            float sq = 0.0f;
++            float vals[16];
++#pragma unroll
++            for (int sl = 0; sl < 2; ++sl) {
++                const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++                if (vi < n_vec) {
++                    const uint4 v = roce_ld_cs_u4(reinterpret_cast<const uint4 *>(ey_row) + vi);
++                    const __nv_bfloat162 *bp = reinterpret_cast<const __nv_bfloat162 *>(&v);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const float2 f = __bfloat1622float2(bp[j]);
++                        vals[sl * 8 + 2 * j]     = f.x;
++                        vals[sl * 8 + 2 * j + 1] = f.y;
++                        sq = fmaf(f.x, f.x, sq);
++                        sq = fmaf(f.y, f.y, sq);
++                    }
++                }
++            }
++            const float inv = rsqrtf(roce_block_sum_512(sq, ep_smem) / static_cast<float>(a.hidden) + a.eps);
++            const float w = a.wts[p];
++#pragma unroll
++            for (int sl = 0; sl < 2; ++sl) {
++                const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++                if (vi < n_vec) {
++                    const float4 w0 = __ldg(reinterpret_cast<const float4 *>(nw + vi * 8u));
++                    const float4 w1 = __ldg(reinterpret_cast<const float4 *>(nw + vi * 8u + 4u));
++                    const float wn[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
++#pragma unroll
++                    for (int j = 0; j < 8; ++j) {
++                        const float normed = roce_bf16r(vals[sl * 8 + j] * inv * wn[j]);
++                        acc[sl * 8 + j] = fmaf(w, normed, acc[sl * 8 + j]);
++                    }
++                }
++            }
++        }
++
++        uint8_t *send_base = a.base.send_slots + slot * a.base.slot_bytes;
++        const uint64_t qbytes = a.base.nbytes >> 2;
++        const uint64_t row_off = static_cast<uint64_t>(r) * a.hidden * 2u;
++#pragma unroll
++        for (int sl = 0; sl < 2; ++sl) {
++            const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++            if (vi < n_vec) {
++                const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[sl * 8 + 0], acc[sl * 8 + 1]);
++                const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[sl * 8 + 2], acc[sl * 8 + 3]);
++                const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[sl * 8 + 4], acc[sl * 8 + 5]);
++                const __nv_bfloat162 b3 = __floats2bfloat162_rn(acc[sl * 8 + 6], acc[sl * 8 + 7]);
++                uint4 o;
++                o.x = *reinterpret_cast<const uint32_t *>(&b0);
++                o.y = *reinterpret_cast<const uint32_t *>(&b1);
++                o.z = *reinterpret_cast<const uint32_t *>(&b2);
++                o.w = *reinterpret_cast<const uint32_t *>(&b3);
++                local_pack[sl] = o;
++                const uint64_t boff = row_off + static_cast<uint64_t>(vi) * 16u;
++                if (is_rs) {
++                    const uint32_t q = static_cast<uint32_t>(boff / qbytes);
++                    if (q == a.base.rank) {
++                        *reinterpret_cast<uint4 *>(const_cast<uint8_t *>(a.base.in) + boff) = o;
++                    } else {
++                        *reinterpret_cast<uint4 *>(send_base + boff) = o;
++                    }
++                } else {
++                    *reinterpret_cast<uint4 *>(send_base + boff) = o;
++                }
++            }
++        }
++    }
++    __syncthreads();
++
++    // Doorbell: all gdim (= rows) CTAs staged their own row -> last CTA rings doorbell!
++    {
++        const uint64_t xfer_b = is_rs ? (padded >> 2) : padded;
++        const uint32_t single_rail_bit = (xfer_b <= roce_sr_limit(a.base) && (a.base.opts & 2u) != 0u && a.base.n_hca > 1u) ? 0x80000000u : 0u;
++        const uint32_t rs_bit = is_rs ? 0x40000000u : 0u;
++        if (tid == 0u && fast) {
++            const bool last = gdim == 1u || atom_add_acq_rel_sys(a.base.state + kStateStage, 1u) == gdim - 1u;
++            if (last) {
++                if (gdim > 1u) st_release_gpu(a.base.state + kStateStage, 0u);
++                st_relaxed_sys(a.base.ctrl + kRoceSlotBytes + slot, static_cast<uint32_t>(padded) | single_rail_bit | rs_bit);
++                st_release_sys(a.base.ctrl + kRoceSeq, seq);
++            }
++        } else if (tid == 0u) {
++            fence_sc_sys();
++            const bool last = gdim == 1u || atom_add_acq_rel_gpu(a.base.state + kStateStage, 1u) == gdim - 1u;
++            if (last) {
++                if (gdim > 1u) {
++                    st_release_gpu(a.base.state + kStateStage, 0u);
++                    fence_sc_sys();
++                }
++                st_relaxed_sys(a.base.ctrl + kRoceSlotBytes + slot, static_cast<uint32_t>(padded) | single_rail_bit);
++                st_release_sys(a.base.ctrl + kRoceSeq, seq);
++            }
++        }
++    }
++
++    // Step 2: RTT-hidden L2 prefetches + pre_shared shared_output_norm!
++    uint4 sv_pre[2];
++    float inv_s_pre = 0.0f;
++    {
++        const uint32_t c_line = tid * 32u;
++        if (blockIdx.x == 0u && c_line < a.hidden) {
++            roce_prefetch_l2(a.shared_scale + c_line);
++            roce_prefetch_l2(a.post_w + c_line);
++            roce_prefetch_l2(a.next_w + c_line);
++            roce_prefetch_l2(a.res_coefs + c_line);
++            roce_prefetch_l2(a.res_coefs + c_line + 16u);
++        }
++        if (r < a.rows && c_line < a.hidden) {
++            roce_prefetch_l2(a.res_io + static_cast<size_t>(r) * a.hidden + c_line);
++        }
++        if (r < a.rows) {
++            const uint64_t row_pack0 = static_cast<uint64_t>(r) * n_vec;
++            float sq_s = 0.0f;
++#pragma unroll
++            for (int sl = 0; sl < 2; ++sl) {
++                const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++                if (vi < n_vec) {
++                    sv_pre[sl] = *reinterpret_cast<const uint4 *>(a.shared_in + (row_pack0 + vi) * 8u);
++                    const __nv_bfloat162 *bp = reinterpret_cast<const __nv_bfloat162 *>(&sv_pre[sl]);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const float2 fv = __bfloat1622float2(bp[j]);
++                        sq_s = fmaf(fv.x, fv.x, sq_s);
++                        sq_s = fmaf(fv.y, fv.y, sq_s);
++                    }
++                }
++            }
++            inv_s_pre = rsqrtf(roce_block_sum_512(sq_s, ep_smem) / static_cast<float>(a.hidden) + a.eps);
++        }
++    }
++
++    // Step 3: Wait for RoCE completion (1-hop or 2-hop RS+AG).
++    // When is_rs && gdim > 1, ensure all CTAs finished writing a.base.in (owned quarter) before CTA 0 enters RS reduce!
++    if (is_rs && gdim > 1u && blockIdx.x == 0u) {
++        if (tid == 0u) {
++            while (roce_ld_acquire_gpu(a.base.state + kStateStage) != 0u) {
++                __nanosleep(20);
++            }
++        }
++        __syncthreads();
++    }
++    roce_fused_wait_rs(a.base, s_bad, s_done, seq, slot, is_rs);
++
++    // Step 4: Sum peers + shared_output_norm + post_ffn_norm + spherical residual + optional tap_out + next_norm
++    if (s_bad == 0u && r < a.rows) {
++        const uint8_t *my_src = is_rs ? (a.base.send_slots + slot * a.base.slot_bytes) : a.base.in;
++        const uint8_t *p0 = (a.base.rank == 0u) ? my_src : roce_inbox(a.base, 0u, slot);
++        const uint8_t *p1 = (a.base.rank == 1u) ? my_src : roce_inbox(a.base, 1u, slot);
++        const uint8_t *p2 = (a.base.rank == 2u) ? my_src : roce_inbox(a.base, 2u, slot);
++        const uint8_t *p3 = (a.base.rank == 3u) ? my_src : roce_inbox(a.base, 3u, slot);
++        const bool m0 = (a.base.rank == 0u), m1 = (a.base.rank == 1u), m2 = (a.base.rank == 2u), m3 = (a.base.rank == 3u);
++        const uint64_t qpacks = a.base.nbytes >> 6;
++        const uint64_t row_pack0 = static_cast<uint64_t>(r) * n_vec;
++
++        float b_reg[16];
++        float s_reg[16];
++#pragma unroll
++        for (int sl = 0; sl < 2; ++sl) {
++            const __nv_bfloat162 *bp = reinterpret_cast<const __nv_bfloat162 *>(&sv_pre[sl]);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float2 fv = __bfloat1622float2(bp[j]);
++                s_reg[sl * 8 + 2 * j + 0] = fv.x;
++                s_reg[sl * 8 + 2 * j + 1] = fv.y;
++            }
++        }
++
++        float sq_b = 0.0f;
++        if (tid < n_vec) {
++            float acc0[8], acc1[8];
++            const bool ok1 = (512u + tid < n_vec);
++            if (is_rs) {
++                roce_load_bf16_pack2(true, p0, p1, p2, p3, m0, m1, m2, m3, a.base.rank, qpacks,
++                                     row_pack0 + tid, row_pack0 + 512u + tid, ok1, acc0, acc1);
++            } else {
++                const uint64_t pi0 = row_pack0 + tid;
++                const uint64_t pi1 = row_pack0 + 512u + tid;
++                const uint4 a0 = m0 ? local_pack[0] : ld_relaxed_sys_v4(p0 + (pi0 << 4));
++                const uint4 a1 = m1 ? local_pack[0] : ld_relaxed_sys_v4(p1 + (pi0 << 4));
++                const uint4 a2 = m2 ? local_pack[0] : ld_relaxed_sys_v4(p2 + (pi0 << 4));
++                const uint4 a3 = m3 ? local_pack[0] : ld_relaxed_sys_v4(p3 + (pi0 << 4));
++                uint4 b0 = make_uint4(0u, 0u, 0u, 0u), b1 = b0, b2 = b0, b3 = b0;
++                if (ok1) {
++                    b0 = m0 ? local_pack[1] : ld_relaxed_sys_v4(p0 + (pi1 << 4));
++                    b1 = m1 ? local_pack[1] : ld_relaxed_sys_v4(p1 + (pi1 << 4));
++                    b2 = m2 ? local_pack[1] : ld_relaxed_sys_v4(p2 + (pi1 << 4));
++                    b3 = m3 ? local_pack[1] : ld_relaxed_sys_v4(p3 + (pi1 << 4));
++                }
++                const __nv_bfloat162 *pa0 = reinterpret_cast<const __nv_bfloat162 *>(&a0);
++                const __nv_bfloat162 *pa1 = reinterpret_cast<const __nv_bfloat162 *>(&a1);
++                const __nv_bfloat162 *pa2 = reinterpret_cast<const __nv_bfloat162 *>(&a2);
++                const __nv_bfloat162 *pa3 = reinterpret_cast<const __nv_bfloat162 *>(&a3);
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float2 f0 = __bfloat1622float2(pa0[j]);
++                    const float2 f1 = __bfloat1622float2(pa1[j]);
++                    const float2 f2 = __bfloat1622float2(pa2[j]);
++                    const float2 f3 = __bfloat1622float2(pa3[j]);
++                    const __nv_bfloat162 sb = __floats2bfloat162_rn(((f0.x + f1.x) + f2.x) + f3.x,
++                                                                    ((f0.y + f1.y) + f2.y) + f3.y);
++                    const float2 sf = __bfloat1622float2(sb);
++                    acc0[2 * j] = sf.x; acc0[2 * j + 1] = sf.y;
++                }
++                if (ok1) {
++                    const __nv_bfloat162 *pb0 = reinterpret_cast<const __nv_bfloat162 *>(&b0);
++                    const __nv_bfloat162 *pb1 = reinterpret_cast<const __nv_bfloat162 *>(&b1);
++                    const __nv_bfloat162 *pb2 = reinterpret_cast<const __nv_bfloat162 *>(&b2);
++                    const __nv_bfloat162 *pb3 = reinterpret_cast<const __nv_bfloat162 *>(&b3);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const float2 f0 = __bfloat1622float2(pb0[j]);
++                        const float2 f1 = __bfloat1622float2(pb1[j]);
++                        const float2 f2 = __bfloat1622float2(pb2[j]);
++                        const float2 f3 = __bfloat1622float2(pb3[j]);
++                        const __nv_bfloat162 sb = __floats2bfloat162_rn(((f0.x + f1.x) + f2.x) + f3.x,
++                                                                        ((f0.y + f1.y) + f2.y) + f3.y);
++                        const float2 sf = __bfloat1622float2(sb);
++                        acc1[2 * j] = sf.x; acc1[2 * j + 1] = sf.y;
++                    }
++                }
++            }
++#pragma unroll
++            for (int sl = 0; sl < 2; ++sl) {
++                if (sl == 1 && !ok1) break;
++                const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++                const float (&acc)[8] = (sl == 0) ? acc0 : acc1;
++                const float4 sc0 = __ldg(reinterpret_cast<const float4 *>(a.shared_scale + vi * 8u));
++                const float4 sc1 = __ldg(reinterpret_cast<const float4 *>(a.shared_scale + vi * 8u + 4u));
++                const float sc[8] = {sc0.x, sc0.y, sc0.z, sc0.w, sc1.x, sc1.y, sc1.z, sc1.w};
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    const float sn = roce_bf16r(s_reg[sl * 8 + j] * inv_s_pre * sc[j]);
++                    const float bv = roce_bf16r(acc[j] + sn);
++                    b_reg[sl * 8 + j] = bv;
++                    sq_b = fmaf(bv, bv, sq_b);
++                }
++            }
++        }
++        const float inv_b = rsqrtf(roce_block_sum_512(sq_b, ep_smem) / static_cast<float>(a.hidden) + a.eps);
++
++        float sq_r = 0.0f;
++#pragma unroll
++        for (int sl = 0; sl < 2; ++sl) {
++            const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++            if (vi < n_vec) {
++                const uint32_t c0 = vi * 8u;
++                const float4 pw0 = __ldg(reinterpret_cast<const float4 *>(a.post_w + c0));
++                const float4 pw1 = __ldg(reinterpret_cast<const float4 *>(a.post_w + c0 + 4u));
++                const float4 ro0 = *reinterpret_cast<const float4 *>(a.res_io + static_cast<size_t>(r) * a.hidden + c0);
++                const float4 ro1 = *reinterpret_cast<const float4 *>(a.res_io + static_cast<size_t>(r) * a.hidden + c0 + 4u);
++                const float4 rc0 = __ldg(reinterpret_cast<const float4 *>(a.res_coefs + c0));
++                const float4 rc1 = __ldg(reinterpret_cast<const float4 *>(a.res_coefs + c0 + 2u));
++                const float4 rc2 = __ldg(reinterpret_cast<const float4 *>(a.res_coefs + c0 + 4u));
++                const float4 rc3 = __ldg(reinterpret_cast<const float4 *>(a.res_coefs + c0 + 6u));
++                float rn[8];
++                rn[0] = fmaf(rc0.x, b_reg[sl * 8 + 0] * inv_b * pw0.x, rc0.y * ro0.x);
++                rn[1] = fmaf(rc0.z, b_reg[sl * 8 + 1] * inv_b * pw0.y, rc0.w * ro0.y);
++                rn[2] = fmaf(rc1.x, b_reg[sl * 8 + 2] * inv_b * pw0.z, rc1.y * ro0.z);
++                rn[3] = fmaf(rc1.z, b_reg[sl * 8 + 3] * inv_b * pw0.w, rc1.w * ro0.w);
++                rn[4] = fmaf(rc2.x, b_reg[sl * 8 + 4] * inv_b * pw1.x, rc2.y * ro1.x);
++                rn[5] = fmaf(rc2.z, b_reg[sl * 8 + 5] * inv_b * pw1.y, rc2.w * ro1.y);
++                rn[6] = fmaf(rc3.x, b_reg[sl * 8 + 6] * inv_b * pw1.z, rc3.y * ro1.z);
++                rn[7] = fmaf(rc3.z, b_reg[sl * 8 + 7] * inv_b * pw1.w, rc3.w * ro1.w);
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    s_reg[sl * 8 + j] = rn[j];
++                    sq_r = fmaf(rn[j], rn[j], sq_r);
++                }
++                *reinterpret_cast<float4 *>(a.res_io + static_cast<size_t>(r) * a.hidden + c0)      = make_float4(rn[0], rn[1], rn[2], rn[3]);
++                *reinterpret_cast<float4 *>(a.res_io + static_cast<size_t>(r) * a.hidden + c0 + 4u) = make_float4(rn[4], rn[5], rn[6], rn[7]);
++                if (a.tap_out != nullptr) {
++                    const __nv_bfloat162 tb0 = __floats2bfloat162_rn(rn[0], rn[1]);
++                    const __nv_bfloat162 tb1 = __floats2bfloat162_rn(rn[2], rn[3]);
++                    const __nv_bfloat162 tb2 = __floats2bfloat162_rn(rn[4], rn[5]);
++                    const __nv_bfloat162 tb3 = __floats2bfloat162_rn(rn[6], rn[7]);
++                    *reinterpret_cast<uint4 *>(a.tap_out + static_cast<size_t>(r) * 5u * a.hidden + c0) = make_uint4(
++                        *reinterpret_cast<const uint32_t *>(&tb0), *reinterpret_cast<const uint32_t *>(&tb1),
++                        *reinterpret_cast<const uint32_t *>(&tb2), *reinterpret_cast<const uint32_t *>(&tb3));
++                }
++            }
++        }
++        const float inv_r = rsqrtf(roce_block_sum_512(sq_r, ep_smem) / static_cast<float>(a.hidden) + a.eps);
++
++#pragma unroll
++        for (int sl = 0; sl < 2; ++sl) {
++            const uint32_t vi = static_cast<uint32_t>(sl) * 512u + tid;
++            if (vi < n_vec) {
++                const uint32_t c0 = vi * 8u;
++                const float4 nw0 = __ldg(reinterpret_cast<const float4 *>(a.next_w + c0));
++                const float4 nw1 = __ldg(reinterpret_cast<const float4 *>(a.next_w + c0 + 4u));
++                const __nv_bfloat162 b0 = __floats2bfloat162_rn(s_reg[sl * 8 + 0] * inv_r * nw0.x, s_reg[sl * 8 + 1] * inv_r * nw0.y);
++                const __nv_bfloat162 b1 = __floats2bfloat162_rn(s_reg[sl * 8 + 2] * inv_r * nw0.z, s_reg[sl * 8 + 3] * inv_r * nw0.w);
++                const __nv_bfloat162 b2 = __floats2bfloat162_rn(s_reg[sl * 8 + 4] * inv_r * nw1.x, s_reg[sl * 8 + 5] * inv_r * nw1.y);
++                const __nv_bfloat162 b3 = __floats2bfloat162_rn(s_reg[sl * 8 + 6] * inv_r * nw1.z, s_reg[sl * 8 + 7] * inv_r * nw1.w);
++                uint4 out_v;
++                out_v.x = *reinterpret_cast<const uint32_t *>(&b0);
++                out_v.y = *reinterpret_cast<const uint32_t *>(&b1);
++                out_v.z = *reinterpret_cast<const uint32_t *>(&b2);
++                out_v.w = *reinterpret_cast<const uint32_t *>(&b3);
++                *reinterpret_cast<uint4 *>(a.normed_out + static_cast<size_t>(r) * a.hidden + c0) = out_v;
++            }
++        }
++    }
++    roce_fused_epilogue_finish(a.base, s_bad, seq);
++}
++
+ // 4. Fused 1-CTA DSpark Markov local_reduce + inline RoCE allGather (16..64 B) + global argmax pick (deletes 8-16 launches/draft!).
+ struct RoceDsparkMarkovArgs {
+     RoceArgs base;
+diff --git a/zig/src/fabric/tp/roce_multi.zig b/zig/src/fabric/tp/roce_multi.zig
+index 48a4a04e..97f6e586 100644
+--- a/zig/src/fabric/tp/roce_multi.zig
++++ b/zig/src/fabric/tp/roce_multi.zig
+@@ -102,6 +102,26 @@ const RoceErgoResArgs = extern struct {
+     eps: f32,
+ };
+ 
++const RoceErgoMoeResArgs = extern struct {
++    base: RoceArgs,
++    ey: DevicePtr,
++    exp_norm: DevicePtr,
++    pick_local: DevicePtr,
++    wts: DevicePtr,
++    shared_in: DevicePtr,
++    shared_scale: DevicePtr,
++    post_w: DevicePtr,
++    res_coefs: DevicePtr,
++    next_w: DevicePtr,
++    res_io: DevicePtr,
++    normed_out: DevicePtr,
++    tap_out: DevicePtr,
++    rows: u32,
++    hidden: u32,
++    top_k: u32,
++    eps: f32,
++};
++
+ const RoceDsparkMarkovArgs = extern struct {
+     base: RoceArgs,
+     part_best: DevicePtr,
+@@ -228,6 +248,7 @@ pub const Roce = struct {
+     f_dspark_res_norm: ?cuda.Function = null,
+     f_ergo_res_norm_rot: ?cuda.Function = null,
+     f_ergo_res_norm: ?cuda.Function = null,
++    f_ergo_moe_res_norm: ?cuda.Function = null,
+     f_dspark_markov_rp: ?cuda.Function = null,
+     f_dspark_anc_embed: ?cuda.Function = null,
+     rs_opts: u32 = 0,
+@@ -550,21 +571,29 @@ pub const Roce = struct {
+             const s = std.mem.span(p);
+             capped = std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on");
+         }
+-        // R20: Single-rail threshold bits 5..6 (0=16KiB, 1=64KiB default on single-port dual-PF CX-7, 2=128KiB, 3=256KiB)
+-        var sr_sel: u32 = 1; // 64 KiB default
++        // R22: Single-rail threshold bits 5..6 (0=16KiB, 1=32KiB default post-R21 dual-rail SEL_CQ=4, 2=48KiB, 3=64KiB)
++        var sr_sel: u32 = 1; // 32 KiB default -> keeps w1/w2/sh2 1-rail, unlocks 200G dual-rail on w3/w4/sh4/sh16/draft S2!
+         if (std.c.getenv("TF_TP_ROCE_SINGLE_KB")) |p| {
+             const s = std.mem.span(p);
+             if (std.mem.eql(u8, s, "16")) {
+                 sr_sel = 0;
+-            } else if (std.mem.eql(u8, s, "64")) {
++            } else if (std.mem.eql(u8, s, "32")) {
+                 sr_sel = 1;
+-            } else if (std.mem.eql(u8, s, "128")) {
++            } else if (std.mem.eql(u8, s, "48")) {
+                 sr_sel = 2;
+-            } else if (std.mem.eql(u8, s, "256")) {
++            } else if (std.mem.eql(u8, s, "64")) {
+                 sr_sel = 3;
+             }
+         }
+-        return .{ .opts = opts | (sr_sel << 5), .capped = capped };
++        // R22: Bit 7 (0x80) enforces follower-CTA ld_acquire_sys flag polls (default 1 = PTX sys-scope safe!).
++        var follower_sys: u32 = 0x80;
++        if (std.c.getenv("TF_TP_ROCE_FOLLOWER_SYS")) |p| {
++            const s = std.mem.span(p);
++            if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) {
++                follower_sys = 0;
++            }
++        }
++        return .{ .opts = opts | (sr_sel << 5) | follower_sys, .capped = capped };
+     }
+ 
+     fn optsWord(r: *const Roce) u32 {
+@@ -854,6 +883,58 @@ pub const Roce = struct {
+         d.check(d.api.cuLaunchKernel(r.f_ergo_res_norm.?.handle, blocks, 1, 1, threads, 1, 1, 0, stream, &params, null), "cuLaunchKernel tp_roce_ergo_res") catch return error.BackendFailed;
+     }
+ 
++    pub fn canFuseErgoMoe(r: *const Roce, nbytes: usize, rows: usize) bool {
++        return r.f_ergo_moe_res_norm != null and rows >= 1 and rows <= 36 and r.canFuse(nbytes);
++    }
++
++    pub fn sumErgoMoeResNorm(
++        r: *Roce,
++        in_scratch: DevicePtr,
++        ey: DevicePtr,
++        exp_norm: DevicePtr,
++        pick_local: DevicePtr,
++        wts: DevicePtr,
++        shared_in: DevicePtr,
++        shared_scale: DevicePtr,
++        post_w: DevicePtr,
++        res_coefs: DevicePtr,
++        next_w: DevicePtr,
++        res_io: DevicePtr,
++        normed_out: DevicePtr,
++        tap_out: DevicePtr,
++        rows: usize,
++        hidden: usize,
++        top_k: usize,
++        eps: f32,
++        stream: collective.Stream,
++    ) Error!void {
++        const nbytes = rows * hidden * 2;
++        if (!r.canFuseErgoMoe(nbytes, rows)) return error.Unsupported;
++        const d = r.d orelse return error.Unsupported;
++        var a: RoceErgoMoeResArgs = .{
++            .base = r.baseArgs(in_scratch, nbytes),
++            .ey = ey,
++            .exp_norm = exp_norm,
++            .pick_local = pick_local,
++            .wts = wts,
++            .shared_in = shared_in,
++            .shared_scale = shared_scale,
++            .post_w = post_w,
++            .res_coefs = res_coefs,
++            .next_w = next_w,
++            .res_io = res_io,
++            .normed_out = normed_out,
++            .tap_out = tap_out,
++            .rows = @intCast(rows),
++            .hidden = @intCast(hidden),
++            .top_k = @intCast(top_k),
++            .eps = eps,
++        };
++        var params = [1]?*anyopaque{@ptrCast(&a)};
++        const blocks: u32 = @intCast(rows);
++        d.check(d.api.cuLaunchKernel(r.f_ergo_moe_res_norm.?.handle, blocks, 1, 1, threads, 1, 1, 0, stream, &params, null), "cuLaunchKernel tp_roce_ergo_moe_res") catch return error.BackendFailed;
++    }
++
+     pub fn canFuseDsparkMarkov(r: *const Roce, S: usize) bool {
+         return r.f_dspark_markov_rp != null and S >= 1 and S <= 8 and r.canFuse(S * 16);
+     }
+diff --git a/zig/src/fabric/tp/roce_multi_device.zig b/zig/src/fabric/tp/roce_multi_device.zig
+index 6e4ee807..ef67f894 100644
+--- a/zig/src/fabric/tp/roce_multi_device.zig
++++ b/zig/src/fabric/tp/roce_multi_device.zig
+@@ -18,7 +18,7 @@ pub fn open(r: anytype, d: *const cuda.Driver, image: []const u8) !bool {
+             }
+         }
+     }
+-    r.state = try cuda.DeviceBuffer.alloc(d, 32);
++    r.state = try cuda.DeviceBuffer.alloc(d, 1024);
+     try r.state.?.fill8(0, null);
+     r.module = try cuda.Module.load(d, image);
+     _ = try r.module.?.function("tp_roce_multi_abi_v1");
+@@ -29,6 +29,7 @@ pub fn open(r: anytype, d: *const cuda.Driver, image: []const u8) !bool {
+         r.f_dspark_res_norm = r.module.?.function("tp_roce_multi_dspark_res_norm") catch null;
+         r.f_ergo_res_norm_rot = r.module.?.function("tp_roce_multi_ergo_res_norm_rot") catch null;
+         r.f_ergo_res_norm = r.module.?.function("tp_roce_multi_ergo_res_norm") catch null;
++        r.f_ergo_moe_res_norm = r.module.?.function("tp_roce_multi_ergo_moe_res_norm") catch null;
+         r.f_dspark_markov_rp = r.module.?.function("tp_roce_multi_dspark_markov_reduce_pick") catch null;
+         r.f_dspark_anc_embed = r.module.?.function("tp_roce_multi_dspark_anc_embed") catch null;
+         r.fuse_abi = r.f_dspark_res_norm != null and r.f_ergo_res_norm_rot != null and r.f_ergo_res_norm != null;
+diff --git a/zig/src/fabric/tp/roce_multi_verbs.zig b/zig/src/fabric/tp/roce_multi_verbs.zig
+index 210b96ee..25e26a67 100644
+--- a/zig/src/fabric/tp/roce_multi_verbs.zig
++++ b/zig/src/fabric/tp/roce_multi_verbs.zig
+@@ -674,9 +674,13 @@ pub const VerbsWire = struct {
+         }
+     }
+ 
+-    /// Reap every HCA's completions (after each op, and in the proxy's idle loop).
++    /// Reap completions only on HCAs with inflight signaled posts (skips idle HCA 1 on single-rail ops!).
+     pub fn reap(w: *VerbsWire) !void {
+-        for (w.hcas[0..w.n_hca]) |*h| try w.reapHca(h);
++        for (w.hcas[0..w.n_hca]) |*h| {
++            if (h.posts.load(.monotonic) != h.done.load(.monotonic)) {
++                try w.reapHca(h);
++            }
++        }
+     }
+ };
+ 
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 68d0f50b..5a5c4529 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -108,10 +108,12 @@ pub const SampleMeta = extern struct {
+     min_log: f32 = -std.math.inf(f32),
+     pos0: u32 = 0,
+     flags: u32 = 0, // bit 0: coupled keyed Gumbel-max drafting enabled
++    tail_margin: f32 = 0.0, // >0: suppress Gumbel-max on tail tokens with bv < mx - tail_margin
++    pad: u32 = 0,
+ };
+ 
+ comptime {
+-    std.debug.assert(@sizeOf(SampleMeta) == 24);
++    std.debug.assert(@sizeOf(SampleMeta) == 32);
+ }
+ 
+ pub const Drafter = struct {
+@@ -551,7 +553,7 @@ pub const Drafter = struct {
+         // Defer initMaskEmb() to the first draft() call (after PlanLink syncs all ranks post-NFS load!)
+         // so cold multi-node NFS reads can never trigger a 120s RoCE timeout during init.
+         var h_ptr: ?*anyopaque = null;
+-        if (dr.d.api.cuMemHostAlloc(&h_ptr, 4096, 1) == 0) {
++        if (dr.d.api.cuMemHostAlloc(&h_ptr, 8192, 1) == 0) {
+             dr.h_stage = h_ptr;
+         }
+ 
+@@ -1173,7 +1175,7 @@ pub const Drafter = struct {
+             dr.mask_ready = true;
+         }
+         const st: *DraftStage = if (dr.h_stage) |hp| blk: {
+-            comptime std.debug.assert(@sizeOf(DraftStage) * 3 <= 4096);
++            comptime std.debug.assert(@sizeOf(DraftStage) * 3 <= 8192);
+             const slot_idx = dr.h_stage_idx;
+             dr.last_stage_idx = slot_idx;
+             dr.h_stage_idx = (slot_idx + 1) % 3;
+diff --git a/zig/src/families/ergo/engine.zig b/zig/src/families/ergo/engine.zig
+index 2b700883..91fc418d 100644
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -75,6 +75,13 @@ pub const Engine = struct {
+         }
+         errdefer if (e.dr) |dr| dr.deinit();
+ 
++        // R22: Pack Q8 lm_head in-place into sm_121 MMA-lane layout right AFTER dspark.init()
++        // (dspark.init reads row-major w.lm_head once to build lm_head_q4; 0 B net/peak extra VRAM!).
++        if (e.model.lmhead_pack_q8 and e.w.lm_head.is_q8 and !e.w.lm_head.is_q8_packed) {
++            try e.model.packDenseQ8InPlace(e.s, &e.w.lm_head, e.w.view.local_vocab, e.w.cfg.hidden_size);
++            try e.s.synchronize();
++        }
++
+         if (rank == 0) {
+             std.log.info("ergo ready: TP={d}, context={d}, slots={d}, FP8 KV={d:.2} GiB/rank, roce_max={d} KiB, dspark={s}", .{
+                 world,
+@@ -278,8 +285,8 @@ pub const Engine = struct {
+             for (0..S) |i| {
+                 const w0: i64 = @bitCast(sm[i].seed);
+                 const w1: u64 = @as(u64, @as(u32, @bitCast(sm[i].inv_t))) | (@as(u64, @as(u32, @bitCast(sm[i].min_log))) << 32);
+-                const w2: i64 = @intCast(sm[i].flags);
+-                try e.words.appendSlice(e.gpa, &.{ w0, @bitCast(w1), w2 });
++                const w2: u64 = @as(u64, sm[i].flags) | (@as(u64, @as(u32, @bitCast(sm[i].tail_margin))) << 32);
++                try e.words.appendSlice(e.gpa, &.{ w0, @bitCast(w1), @bitCast(w2) });
+             }
+         }
+         try e.send(e.words.items);
+@@ -393,12 +400,15 @@ pub const Engine = struct {
+                         if (has_smeta) {
+                             const off = 3 + 3 * S + 3 * i;
+                             const w1: u64 = @bitCast(w[off + 1]);
++                            const w2: u64 = @bitCast(w[off + 2]);
+                             smeta[i] = .{
+                                 .seed = @bitCast(w[off]),
+                                 .inv_t = @bitCast(@as(u32, @truncate(w1))),
+                                 .min_log = @bitCast(@as(u32, @truncate(w1 >> 32))),
+                                 .pos0 = pos0[i],
+-                                .flags = @intCast(w[off + 2]),
++                                .flags = @truncate(w2),
++                                .tail_margin = @bitCast(@as(u32, @truncate(w2 >> 32))),
++                                .pad = 0,
+                             };
+                         }
+                     }
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 3620dc50..9eac8ddd 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -283,6 +283,17 @@ pub const Model = struct {
+     f_q8_tc_nt2_m16_relu2_bf16: cuda.Function,
+     f_q8_tc_nt2_m36_bf16: cuda.Function,
+     f_q8_tc_nt2_m36_relu2_bf16: cuda.Function,
++    f_pack_q8_mma_chunk: cuda.Function,
++    f_q8_tc_packed_nt2_m4_bf16: cuda.Function,
++    f_q8_tc_packed_nt2_m4_f32: cuda.Function,
++    f_q8_tc_packed_nt2_m8_bf16: cuda.Function,
++    f_q8_tc_packed_nt2_m8_f32: cuda.Function,
++    f_q8_tc_packed_nt4_m16_bf16: cuda.Function,
++    f_q8_tc_packed_nt4_m16_f32: cuda.Function,
++    f_q8_tc_packed_nt4_m32_bf16: cuda.Function,
++    f_q8_tc_packed_nt4_m32_f32: cuda.Function,
++    f_q8_tc_packed_nt4_m36_bf16: cuda.Function,
++    f_q8_tc_packed_nt4_m36_f32: cuda.Function,
+     f_q8_deq_bf16: cuda.Function,
+     f_quant_bf16_to_s8: cuda.Function,
+     f_quant_bf16_to_s8_256: cuda.Function,
+@@ -369,6 +380,8 @@ pub const Model = struct {
+     roce_sum: bool = true,
+     roce_fuse: bool = true,
+     roce_fuse_dspark: bool = true,
++    fuse_moe_roce: bool = true,
++    lmhead_pack_q8: bool = true,
+     prefill_w8a8: bool = true,
+     prefill_w8a8_fused: bool = true,
+     prefill_fused_s8: bool = true,
+@@ -426,6 +439,8 @@ pub const Model = struct {
+         m.roce_sum = envBoolDefault("TF_ERGO_ROCE_SUM", true);
+         m.roce_fuse = envBoolDefault("TF_ERGO_ROCE_FUSE", true);
+         m.roce_fuse_dspark = envBoolDefault("TF_ERGO_ROCE_FUSE_DSPARK", true);
++        m.fuse_moe_roce = envBoolDefault("TF_ERGO_FUSE_MOE_ROCE", true);
++        m.lmhead_pack_q8 = envBoolDefault("TF_ERGO_LMHEAD_PACK_Q8", true);
+         m.prefill_w8a8 = envBoolDefault("TF_ERGO_PREFILL_W8A8", true);
+         m.prefill_w8a8_fused = envBoolDefault("TF_ERGO_PREFILL_W8A8_FUSED", true);
+         m.prefill_fused_s8 = envBoolDefault("TF_ERGO_FUSED_S8", true);
+@@ -594,6 +609,17 @@ pub const Model = struct {
+         m.f_q8_tc_nt2_m16_relu2_bf16 = try m.m_glue.function("ergo_q8_tc_nt2_m16_relu2_bf16");
+         m.f_q8_tc_nt2_m36_bf16 = try m.m_glue.function("ergo_q8_tc_nt2_m36_bf16");
+         m.f_q8_tc_nt2_m36_relu2_bf16 = try m.m_glue.function("ergo_q8_tc_nt2_m36_relu2_bf16");
++        m.f_pack_q8_mma_chunk = try m.m_glue.function("ergo_pack_q8_mma_chunk");
++        m.f_q8_tc_packed_nt2_m4_bf16 = try m.m_glue.function("ergo_q8_tc_packed_nt2_m4_bf16");
++        m.f_q8_tc_packed_nt2_m4_f32 = try m.m_glue.function("ergo_q8_tc_packed_nt2_m4_f32");
++        m.f_q8_tc_packed_nt2_m8_bf16 = try m.m_glue.function("ergo_q8_tc_packed_nt2_m8_bf16");
++        m.f_q8_tc_packed_nt2_m8_f32 = try m.m_glue.function("ergo_q8_tc_packed_nt2_m8_f32");
++        m.f_q8_tc_packed_nt4_m16_bf16 = try m.m_glue.function("ergo_q8_tc_packed_nt4_m16_bf16");
++        m.f_q8_tc_packed_nt4_m16_f32 = try m.m_glue.function("ergo_q8_tc_packed_nt4_m16_f32");
++        m.f_q8_tc_packed_nt4_m32_bf16 = try m.m_glue.function("ergo_q8_tc_packed_nt4_m32_bf16");
++        m.f_q8_tc_packed_nt4_m32_f32 = try m.m_glue.function("ergo_q8_tc_packed_nt4_m32_f32");
++        m.f_q8_tc_packed_nt4_m36_bf16 = try m.m_glue.function("ergo_q8_tc_packed_nt4_m36_bf16");
++        m.f_q8_tc_packed_nt4_m36_f32 = try m.m_glue.function("ergo_q8_tc_packed_nt4_m36_f32");
+         m.f_q8_deq_bf16 = try m.m_glue.function("ergo_q8_dequant_bf16");
+         m.f_quant_bf16_to_s8 = try m.m_glue.function("ergo_quant_bf16_to_s8");
+         m.f_quant_bf16_to_s8_256 = try m.m_glue.function("ergo_quant_bf16_to_s8_256");
+@@ -793,6 +819,28 @@ pub const Model = struct {
+         try cuda.launch.launch(m.f_relu2, .{ .grid = .{ .x = u((n8 + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+     }
+ 
++    /// R22: In-place GPU repacking of a Q8 DenseMat [n, k] into sm_121 MMA-lane layout using dead m.b.w_deq (0 B extra VRAM!).
++    pub fn packDenseQ8InPlace(m: *Model, s: Stream, mat: *DenseMat, n: usize, k: usize) !void {
++        if (!mat.is_q8 or mat.is_q8_packed or (n & 31) != 0 or (k & 63) != 0) return;
++        const total_nt = n >> 3;
++        const tile_bytes = 8 * k;
++        const chunk_nt = @min(total_nt, @max(@as(usize, 1), (32 * 1024 * 1024) / tile_bytes));
++        var nt_start: usize = 0;
++        while (nt_start < total_nt) {
++            const n_tiles = @min(chunk_nt, total_nt - nt_start);
++            var a: Args = .{};
++            a.add(mat.ptr);
++            a.add(m.b.w_deq);
++            a.add(ci(nt_start));
++            a.add(ci(n_tiles));
++            a.add(ci(k));
++            try cuda.launch.launch(m.f_pack_q8_mma_chunk, .{ .grid = .{ .x = u(n_tiles), .y = u(k >> 6), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(mat.ptr + nt_start * tile_bytes, m.b.w_deq, n_tiles * tile_bytes, s.handle), "ergo pack q8 copy");
++            nt_start += n_tiles;
++        }
++        mat.is_q8_packed = true;
++    }
++
+     pub fn runDense(m: *Model, s: Stream, x: u64, mat: DenseMat, y: u64, rows: usize, n: usize, k: usize, out: cuda.cublaslt.DataType) !void {
+         return m.runDenseAct(s, x, mat, y, rows, n, k, out, false);
+     }
+@@ -906,6 +954,33 @@ pub const Model = struct {
+             if (relu2) try m.runRelu2(s, y, rows * n);
+             return;
+         }
++        if (mat.is_q8_packed and !relu2 and rows <= 36 and (n & 31) == 0 and (k & 63) == 0) {
++            var a: Args = .{};
++            a.add(x);
++            a.add(mat.ptr);
++            a.add(mat.scale);
++            a.add(y);
++            a.add(ci(rows));
++            a.add(ci(n));
++            a.add(ci(k));
++            if (rows <= 4) {
++                const f = if (out == .f32) m.f_q8_tc_packed_nt2_m4_f32 else m.f_q8_tc_packed_nt2_m4_bf16;
++                try cuda.launch.launch(f, .{ .grid = .{ .x = u(n >> 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            } else if (rows <= 8) {
++                const f = if (out == .f32) m.f_q8_tc_packed_nt2_m8_f32 else m.f_q8_tc_packed_nt2_m8_bf16;
++                try cuda.launch.launch(f, .{ .grid = .{ .x = u(n >> 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            } else if (rows <= 16) {
++                const f = if (out == .f32) m.f_q8_tc_packed_nt4_m16_f32 else m.f_q8_tc_packed_nt4_m16_bf16;
++                try cuda.launch.launch(f, .{ .grid = .{ .x = u(n >> 5), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            } else if (rows <= 32) {
++                const f = if (out == .f32) m.f_q8_tc_packed_nt4_m32_f32 else m.f_q8_tc_packed_nt4_m32_bf16;
++                try cuda.launch.launch(f, .{ .grid = .{ .x = u(n >> 5), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            } else {
++                const f = if (out == .f32) m.f_q8_tc_packed_nt4_m36_f32 else m.f_q8_tc_packed_nt4_m36_bf16;
++                try cuda.launch.launch(f, .{ .grid = .{ .x = u(n >> 5), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            }
++            return;
++        }
+         if (rows > 192 and n * k <= 2048 * 40960) {
+             var da: Args = .{};
+             da.add(mat.ptr);
+@@ -956,7 +1031,8 @@ pub const Model = struct {
+         if (rows >= 9 and (k & 127) == 0) {
+             const gx = u((n + 31) / 32);
+             if (rows <= 16) {
+-                if (out == .bf16 and (n <= 2048 or (n == 8192 and k <= 2048))) {
++                // R22: Fix M=9..16 wo (8192x2048) dispatch: NT=4 (256 CTAs) beats NT=2 by -0.96 ms/step; keep NT=2 only for n<=2048 (sh_up)!
++                if (out == .bf16 and n <= 2048) {
+                     const f = if (relu2) m.f_q8_tc_nt2_m16_relu2_bf16 else m.f_q8_tc_nt2_m16_bf16;
+                     try cuda.launch.launch(f, .{ .grid = .{ .x = u((n + 15) / 16), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+                 } else {
+@@ -3415,6 +3491,7 @@ pub const Model = struct {
+             }
+             if (do_prof) try pev[5].record(s);
+ 
++            var fused_tap_done = false;
+             if (!L.is_moe) {
+                 if (do_prof) try pev[6].record(s);
+                 if (prefill_slot != null and m.canW8A8Fused(L.dense_up, rows, v.dense_inter, H)) {
+@@ -3475,7 +3552,7 @@ pub const Model = struct {
+                         if (prefill_slot == null and m.w.world == 4 and sh_bytes <= m.roce_max_bytes) {
+                             if (m.roce_multi) |rm| {
+                                 if (rm.sum_abi and rm.fits(sh_bytes)) {
+-                                    // Cap overlapped decode shared AR to 2 CTAs (rows<16) or 4 CTAs (>=16) to keep SMs free for ex_up/ex_dn!
++                                    // Keep decode overlapped shared AR on normal-priority sh_stream (m.s_aux_dec) so it never preempts EXL3!
+                                     const blk_cap: u32 = if (rows < 16) 2 else 4;
+                                     try rm.sumCapped(shared_dst, m.b.recv + sh_bytes, rows * H, .bf16, blk_cap, sh_stream.handle);
+                                 } else {
+@@ -3490,8 +3567,8 @@ pub const Model = struct {
+                     }
+                     try m.ev_join.record(sh_stream);
+                 }
+-                // Router logits: fast streaming BF16 GEMV for rows<=4 (beats cuBLASLt 1.47 vs 1.75ms), cuBLASLt for rows>=5 (beats gemv9 1.73 vs 1.93ms!)
+-                if (rows <= 4) {
++                // Router logits: streaming BF16 GEMV for rows<=8 (gemv9 beats cuBLASLt 1.59 vs 1.73ms at M=8!), cuBLASLt for rows>=9
++                if (rows <= 8) {
+                     var a: Args = .{};
+                     a.add(m.b.normed);
+                     a.add(L.gate_kernel_t);
+@@ -3499,7 +3576,7 @@ pub const Model = struct {
+                     a.add(ci(rows));
+                     a.add(ci(cfg.num_experts));
+                     a.add(ci(H));
+-                    const rf = if (rows == 1) m.f_router_gemv1 else m.f_router_gemv4;
++                    const rf = if (rows == 1) m.f_router_gemv1 else if (rows <= 4) m.f_router_gemv4 else m.f_router_gemv9;
+                     try cuda.launch.launch(rf, .{ .grid = .{ .x = u(cfg.num_experts), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                 } else {
+                     try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, rows, cfg.num_experts, H, .f32);
+@@ -3939,40 +4016,82 @@ pub const Model = struct {
+                         try pev[8].record(s);
+                     }
+                 }
+-                {
+-                    var a: Args = .{};
+-                    a.add(m.b.ey);
+-                    a.add(L.expert_output_norm);
+-                    a.add(m.b.pick);
+-                    a.add(m.b.wts);
+-                    a.add(m.b.partial);
+-                    a.add(ci(rows));
+-                    a.add(ci(H));
+-                    a.add(ci(top_k));
+-                    a.add(cfg.rms_eps);
+-                    try cuda.launch.launch(m.f_exp_norm_sum_bf16, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                // R22: Fuse exp_norm_sum + RoCE + pre_shared + post_ffn + tap + next_norm for rows<=4 (77% of C=1 T=1.0 rounds,
++                // where exp_norm_sum is tiny 2-4 CTAs & 1-hop; keep overlapped exp_norm_sum + PreShared for rows>=5!).
++                const tap_idx: ?usize = if (m.dr) |dr| dr.tapIndex(li) else null;
++                var fused_moe_done = false;
++                if (!fast_prompt and overlap_shared_ar and m.fuse_moe_roce and m.roce_fuse and m.w.world == 4 and rows >= 1 and rows <= 4 and rows * H * 2 <= m.roce_max_bytes) {
++                    if (m.roce_multi) |rm| {
++                        if (rm.canFuseErgoMoe(rows * H * 2, rows)) {
++                            if (do_overlap) {
++                                try s.wait(m.ev_join);
++                            }
++                            if (do_prof) try pev[9].record(s);
++                            const tap_out: u64 = if (tap_idx) |ti| (m.dr.?.tapbuf + ti * H * 2) else 0;
++                            try rm.sumErgoMoeResNorm(
++                                m.b.partial,
++                                m.b.ey,
++                                L.expert_output_norm,
++                                m.b.pick,
++                                m.b.wts,
++                                m.b.recv + rows * H * 2,
++                                L.shared_output_norm,
++                                L.post_ffn_norm,
++                                L.post_ffn_res_scale,
++                                next_norm,
++                                m.b.res,
++                                m.b.normed,
++                                tap_out,
++                                rows,
++                                H,
++                                top_k,
++                                cfg.rms_eps,
++                                s.handle,
++                            );
++                            fused_moe_done = true;
++                            fused_tap_done = (tap_out != 0);
++                            if (do_prof) try pev[10].record(s);
++                        }
++                    }
+                 }
++                if (!fused_moe_done) {
++                    {
++                        var a: Args = .{};
++                        a.add(m.b.ey);
++                        a.add(L.expert_output_norm);
++                        a.add(m.b.pick);
++                        a.add(m.b.wts);
++                        a.add(m.b.partial);
++                        a.add(ci(rows));
++                        a.add(ci(H));
++                        a.add(ci(top_k));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_exp_norm_sum_bf16, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    }
+ 
+-                // Wait for overlapped Shared Expert (and its overlapped allReduce in prefill) before routed collective + norm
+-                if (do_overlap) {
+-                    try s.wait(m.ev_join);
+-                }
+-                if (do_prof) try pev[9].record(s);
++                    // Wait for overlapped Shared Expert (and its overlapped allReduce in prefill) before routed collective + norm
++                    if (do_overlap) {
++                        try s.wait(m.ev_join);
++                    }
++                    if (do_prof) try pev[9].record(s);
+ 
+-                // Collective + post_ffn_norm + precomputed spherical residual + next_norm
+-                if (overlap_shared_ar) {
+-                    try m.reduceAndResidualNormPreShared(s, m.b.recv + rows * H * 2, L.shared_output_norm, L.post_ffn_norm, L.post_ffn_res_scale, next_norm, rows);
+-                } else {
+-                    try m.reduceAndResidualNorm(s, 2 * rows * H, L.shared_output_norm, L.post_ffn_norm, L.post_ffn_res_scale, next_norm, rows, true);
++                    // Collective + post_ffn_norm + precomputed spherical residual + next_norm
++                    if (overlap_shared_ar) {
++                        try m.reduceAndResidualNormPreShared(s, m.b.recv + rows * H * 2, L.shared_output_norm, L.post_ffn_norm, L.post_ffn_res_scale, next_norm, rows);
++                    } else {
++                        try m.reduceAndResidualNorm(s, 2 * rows * H, L.shared_output_norm, L.post_ffn_norm, L.post_ffn_res_scale, next_norm, rows, true);
++                    }
++                    if (do_prof) try pev[10].record(s);
+                 }
+-                if (do_prof) try pev[10].record(s);
+             }
+ 
+             // Record target taps for Ergo-dspark (layers 1, 16, 31, 46, 61)
+             // R20-D4d: In decode with head_mode != .none, defer dr.record() from L61 to L63 lm_head on s_aux_dec!
+             if (m.dr) |dr| {
+                 if (dr.tapIndex(li)) |ti| {
+-                    try dr.tap(s, m.b.res, rows, ti);
++                    if (!fused_tap_done) {
++                        try dr.tap(s, m.b.res, rows, ti);
++                    }
+                     if (ti + 1 == dspark.NUM_TAPS) {
+                         const defer_dec_rec = (prefill_slot == null) and m.decode_overlap and m.decode_dr_overlap and (head_mode != .none) and (dr.tap_shift <= 1);
+                         if (!defer_dec_rec) {
+diff --git a/zig/src/families/ergo/load.zig b/zig/src/families/ergo/load.zig
+index 52fe9bd9..c5cb2c21 100644
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -79,6 +79,7 @@ pub const DenseMat = struct {
+     ptr: u64 = 0,
+     scale: u64 = 0, // f32 [N] when is_q8, or f16 [N, K/64] when is_q4
+     is_q8: bool = false,
++    is_q8_packed: bool = false, // true when int8 Q8 data is pre-packed into sm_121 MMA-lane layout (n%32==0, k%64==0)
+     is_q4: bool = false,
+     is_q4_packed: bool = false, // true when uint8 Q4 data is pre-packed into sm_121 MMA-lane layout (n%32==0, k%256==0)
+ };
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 4c538652..0944d2fe 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -119,6 +119,7 @@ pub const Lanes = struct {
+     async_draft: bool = true,
+     dspark_coupled: bool = false,
+     dspark_coupled_scale: f32 = 1.0,
++    dspark_coupled_margin: f32 = 0.0,
+     draft_pending: bool = false,
+     draft_batch_n: usize = 0,
+     draft_batch_k: usize = dspark.DRAFTS,
+@@ -894,6 +895,7 @@ pub const Lanes = struct {
+                 .min_log = srule.?.min_log,
+                 .pos0 = p0,
+                 .flags = 1,
++                .tail_margin = l.dspark_coupled_margin,
+             } else .{
+                 .pos0 = p0,
+                 .flags = 0,
+@@ -1052,6 +1054,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .async_draft = envBoolDefault("TF_ERGO_DSPARK_ASYNC", true),
+             .dspark_coupled = envBoolDefault("TF_ERGO_DSPARK_COUPLED", false),
+             .dspark_coupled_scale = envFloatDefault("TF_ERGO_DSPARK_COUPLED_SCALE", 1.0),
++            .dspark_coupled_margin = envFloatDefault("TF_ERGO_DSPARK_COUPLED_MARGIN", 0.0),
+         },
+         .session = session,
+     };

@@ -1,0 +1,2623 @@
+diff --git a/zig/kernels/cuda/ergo/attention.cu b/zig/kernels/cuda/ergo/attention.cu
+index 6c178762..7e304377 100644
+--- a/zig/kernels/cuda/ergo/attention.cu
++++ b/zig/kernels/cuda/ergo/attention.cu
+@@ -345,7 +345,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_attn_build_groups(
+ // Block-Verify TensorCore FP8 GQA Split-K Decode Attention (D = 128, G = 8).
+ // Pipelined cp.async.cg double-buffered FP8 Kbuf[2] + mma16832_e4m3 + overlapped V load + interior/tv/rs!=1 fast paths.
+ // Exact FP16 P@V (0 precision loss on V/P!), 27.3 KiB SMEM on NW=5 -> 3 blk/SM, 0 B stack / 0 spills.
+-template <int NW>
++template <int NW, bool OUT_BF16 = false>
+ __device__ __forceinline__ void ergo_attn_verify_fp8_tc_impl(
+     const __nv_bfloat16* __restrict__ q,   // [rows, n_heads, 128]
+     const unsigned char* __restrict__ kc,  // [slots, kv_cap, n_kv_heads, 128]
+@@ -357,7 +357,7 @@ __device__ __forceinline__ void ergo_attn_verify_fp8_tc_impl(
+     const int* __restrict__ grp_start,     // [rows]
+     const int* __restrict__ grp_len,       // [rows]
+     const int* __restrict__ grp_count,     // [1]
+-    float* __restrict__ po,                // [rows, n_heads, n_chunks, 128]
++    void* __restrict__ po,                 // [rows, n_heads, n_chunks, 128] (f32 or bf16)
+     float* __restrict__ pm,                // [rows, n_heads, n_chunks]
+     float* __restrict__ pl,                // [rows, n_heads, n_chunks]
+     int rows,
+@@ -700,10 +700,19 @@ __device__ __forceinline__ void ergo_attn_verify_fp8_tc_impl(
+                 pm[meta] = m0;
+                 pl[meta] = l0;
+             }
+-            float* po_dst = po + meta * D;
++            if constexpr (OUT_BF16) {
++                const float sc0 = (l0 > 0.0f) ? (prev_tv / l0) : 0.0f;
++                __nv_bfloat16* po_dst = reinterpret_cast<__nv_bfloat16*>(po) + meta * D;
+ #pragma unroll
+-            for (int n = 0; n < 16; ++n) {
+-                *reinterpret_cast<float2*>(po_dst + 8 * n + 2 * t) = make_float2(o[n][0] * prev_tv, o[n][1] * prev_tv);
++                for (int n = 0; n < 16; ++n) {
++                    *reinterpret_cast<uint32_t*>(po_dst + 8 * n + 2 * t) = pack_bf16(o[n][0] * sc0, o[n][1] * sc0);
++                }
++            } else {
++                float* po_dst = reinterpret_cast<float*>(po) + meta * D;
++#pragma unroll
++                for (int n = 0; n < 16; ++n) {
++                    *reinterpret_cast<float2*>(po_dst + 8 * n + 2 * t) = make_float2(o[n][0] * prev_tv, o[n][1] * prev_tv);
++                }
+             }
+         }
+         if (live1) {
+@@ -712,10 +721,19 @@ __device__ __forceinline__ void ergo_attn_verify_fp8_tc_impl(
+                 pm[meta] = m1;
+                 pl[meta] = l1;
+             }
+-            float* po_dst = po + meta * D;
++            if constexpr (OUT_BF16) {
++                const float sc1 = (l1 > 0.0f) ? (prev_tv / l1) : 0.0f;
++                __nv_bfloat16* po_dst = reinterpret_cast<__nv_bfloat16*>(po) + meta * D;
+ #pragma unroll
+-            for (int n = 0; n < 16; ++n) {
+-                *reinterpret_cast<float2*>(po_dst + 8 * n + 2 * t) = make_float2(o[n][2] * prev_tv, o[n][3] * prev_tv);
++                for (int n = 0; n < 16; ++n) {
++                    *reinterpret_cast<uint32_t*>(po_dst + 8 * n + 2 * t) = pack_bf16(o[n][2] * sc1, o[n][3] * sc1);
++                }
++            } else {
++                float* po_dst = reinterpret_cast<float*>(po) + meta * D;
++#pragma unroll
++                for (int n = 0; n < 16; ++n) {
++                    *reinterpret_cast<float2*>(po_dst + 8 * n + 2 * t) = make_float2(o[n][2] * prev_tv, o[n][3] * prev_tv);
++                }
+             }
+         }
+     }
+@@ -772,11 +790,110 @@ extern "C" __global__ void __launch_bounds__(160, 3) ergo_attn_verify_fp8_tc_b10
+     int chunk_keys,
+     int n_chunks,
+     float scale) {
+-    ergo_attn_verify_fp8_tc_impl<5>(
++    ergo_attn_verify_fp8_tc_impl<5, false>(
++        q, kc, ks, vc, vs, pos_buf, slot_buf, grp_start, grp_len, grp_count,
++        po, pm, pl, rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
++}
++
++// Normalized BF16 partial-output variant: halves split-K po DRAM traffic on multi-slot sh16..sh36 @8K/@32K!
++extern "C" __global__ void __launch_bounds__(160, 3) ergo_attn_verify_fp8_tc_b10_bf16po(
++    const __nv_bfloat16* __restrict__ q,
++    const unsigned char* __restrict__ kc,
++    const float* __restrict__ ks,
++    const unsigned char* __restrict__ vc,
++    const float* __restrict__ vs,
++    const int* __restrict__ pos_buf,
++    const int* __restrict__ slot_buf,
++    const int* __restrict__ grp_start,
++    const int* __restrict__ grp_len,
++    const int* __restrict__ grp_count,
++    __nv_bfloat16* __restrict__ po,
++    float* __restrict__ pm,
++    float* __restrict__ pl,
++    int rows,
++    int n_heads,
++    int n_kv_heads,
++    int kv_cap,
++    int ring_size,
++    int window,
++    int chunk_keys,
++    int n_chunks,
++    float scale) {
++    ergo_attn_verify_fp8_tc_impl<5, true>(
+         q, kc, ks, vc, vs, pos_buf, slot_buf, grp_start, grp_len, grp_count,
+         po, pm, pl, rows, n_heads, n_kv_heads, kv_cap, ring_size, window, chunk_keys, n_chunks, scale);
+ }
+ 
++extern "C" __global__ void ergo_attn_merge_bf16(
++    const __nv_bfloat16* __restrict__ po,
++    const float* __restrict__ pm,
++    const float* __restrict__ pl,
++    __nv_bfloat16* __restrict__ out,
++    int rows,
++    int n_heads,
++    int n_chunks) {
++    const int h = blockIdx.x;
++    const int r = blockIdx.y;
++    const int lane = threadIdx.x;
++    if (r >= rows || h >= n_heads) return;
++
++    const size_t base = ((size_t)r * n_heads + h) * n_chunks;
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    float l_sum = 0.0f;
++
++    if (n_chunks <= 64) {
++        const float m0 = (lane < n_chunks) ? pm[base + lane] : -INFINITY;
++        const float m1 = (lane + 32 < n_chunks) ? pm[base + lane + 32] : -INFINITY;
++        float m_max = fmaxf(m0, m1);
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, off));
++        const float l0 = (lane < n_chunks) ? pl[base + lane] : 0.0f;
++        const float l1 = (lane + 32 < n_chunks) ? pl[base + lane + 32] : 0.0f;
++        const float w0 = (l0 > 0.0f) ? (l0 * exp2f(m0 - m_max)) : 0.0f;
++        const float w1 = (l1 > 0.0f) ? (l1 * exp2f(m1 - m_max)) : 0.0f;
++        l_sum = w0 + w1;
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) l_sum += __shfl_xor_sync(0xffffffffu, l_sum, off);
++        const int lim0 = min(n_chunks, 32);
++        for (int c = 0; c < lim0; ++c) {
++            const float w = __shfl_sync(0xffffffffu, w0, c);
++            if (w == 0.0f) continue;
++            const uint2 raw = *reinterpret_cast<const uint2*>(po + (base + c) * 128 + lane * 4);
++            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
++            const float2 f0 = __bfloat1622float2(bp[0]), f1 = __bfloat1622float2(bp[1]);
++            acc[0] = fmaf(w, f0.x, acc[0]); acc[1] = fmaf(w, f0.y, acc[1]);
++            acc[2] = fmaf(w, f1.x, acc[2]); acc[3] = fmaf(w, f1.y, acc[3]);
++        }
++        for (int c = 32; c < n_chunks; ++c) {
++            const float w = __shfl_sync(0xffffffffu, w1, c - 32);
++            if (w == 0.0f) continue;
++            const uint2 raw = *reinterpret_cast<const uint2*>(po + (base + c) * 128 + lane * 4);
++            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
++            const float2 f0 = __bfloat1622float2(bp[0]), f1 = __bfloat1622float2(bp[1]);
++            acc[0] = fmaf(w, f0.x, acc[0]); acc[1] = fmaf(w, f0.y, acc[1]);
++            acc[2] = fmaf(w, f1.x, acc[2]); acc[3] = fmaf(w, f1.y, acc[3]);
++        }
++    } else {
++        float m_max = -INFINITY;
++        for (int c = 0; c < n_chunks; ++c) m_max = fmaxf(m_max, pm[base + c]);
++        for (int c = 0; c < n_chunks; ++c) {
++            const float lc = pl[base + c];
++            if (lc == 0.0f) continue;
++            const float w = lc * exp2f(pm[base + c] - m_max);
++            l_sum += w;
++            const uint2 raw = *reinterpret_cast<const uint2*>(po + (base + c) * 128 + lane * 4);
++            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
++            const float2 f0 = __bfloat1622float2(bp[0]), f1 = __bfloat1622float2(bp[1]);
++            acc[0] = fmaf(w, f0.x, acc[0]); acc[1] = fmaf(w, f0.y, acc[1]);
++            acc[2] = fmaf(w, f1.x, acc[2]); acc[3] = fmaf(w, f1.y, acc[3]);
++        }
++    }
++    const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
++    __nv_bfloat16* dst = out + ((size_t)r * n_heads + h) * 128 + lane * 4;
++    *reinterpret_cast<uint32_t*>(dst)     = pack_bf16(acc[0] * inv, acc[1] * inv);
++    *reinterpret_cast<uint32_t*>(dst + 2) = pack_bf16(acc[2] * inv, acc[3] * inv);
++}
++
+ // Merge split-K chunks (log2 pm) -> BF16 attention output [rows, n_heads, 128].
+ // Warp-parallel exp2f (32x fewer SFU ops for n_chunks <= 64). Grid: (n_heads, rows, 1), Block: (32, 1, 1)
+ extern "C" __global__ void ergo_attn_merge(
+diff --git a/zig/kernels/cuda/ergo/glue.cu b/zig/kernels/cuda/ergo/glue.cu
+index 86e7259a..eac28947 100644
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -377,7 +377,7 @@ __device__ __forceinline__ void fwht128_hw(float (&v)[8], int hlane) {
+     }
+ }
+ 
+-template <bool ALLREDUCED, bool FUSE_ROT, bool FUSE_S8 = false, bool WRITE_BF16 = true, bool FUSE_XU_FP8 = false>
++template <bool ALLREDUCED, bool FUSE_ROT, bool FUSE_S8 = false, bool WRITE_BF16 = true, bool FUSE_XU_FP8 = false, bool FUSE_TAP = false>
+ __device__ __forceinline__ void residual_norm_bf16_body(
+     const __nv_bfloat16* __restrict__ recv,
+     const float* __restrict__ shared_scale,
+@@ -396,7 +396,10 @@ __device__ __forceinline__ void residual_norm_bf16_body(
+     int world,
+     int has_shared,
+     int row_stride_recv,
+-    float eps) {
++    float eps,
++    __nv_bfloat16* __restrict__ tap_out = nullptr,
++    int tap_stride = 0,
++    int tap_idx = 0) {
+     const int r = blockIdx.x;
+     const int tid = threadIdx.x;
+     if (r >= rows) return;
+@@ -565,6 +568,15 @@ __device__ __forceinline__ void residual_norm_bf16_body(
+                     *reinterpret_cast<float4*>(res_io + (size_t)r * hidden + c0)     = make_float4(rn[0], rn[1], rn[2], rn[3]);
+                     *reinterpret_cast<float4*>(res_io + (size_t)r * hidden + c0 + 4) = make_float4(rn[4], rn[5], rn[6], rn[7]);
+                 }
++                if constexpr (FUSE_TAP) {
++                    uint4 tv;
++                    tv.x = pack_bf16(rn[0], rn[1]);
++                    tv.y = pack_bf16(rn[2], rn[3]);
++                    tv.z = pack_bf16(rn[4], rn[5]);
++                    tv.w = pack_bf16(rn[6], rn[7]);
++                    __nv_bfloat16* tdst = tap_out + ((size_t)r * tap_stride + tap_idx) * hidden + c0;
++                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(tdst), "r"(tv.x), "r"(tv.y), "r"(tv.z), "r"(tv.w) : "memory");
++                }
+             }
+         }
+     }
+@@ -743,6 +755,46 @@ extern "C" __global__ void __launch_bounds__(512) ergo_residual_norm_strided_s8_
+     residual_norm_bf16_body<true, false, true, false>(reduced, shared_scale, post_w, res_coefs, next_w, nullptr, res_io, nullptr, nullptr, s8_out, s8_sc_out, nullptr, rows, hidden, 1, has_shared, row_stride_recv, eps);
+ }
+ 
++// Fused prefill res_norm_f + DSpark tap write (eliminates 640 MiB FP32 DRAM re-read + 10 launches/4K on tap layers!).
++extern "C" __global__ void __launch_bounds__(512) ergo_residual_norm_strided_tap_bf16(
++    const __nv_bfloat16* __restrict__ reduced,
++    const float* __restrict__ shared_scale,
++    const float* __restrict__ post_w,
++    const float2* __restrict__ res_coefs,
++    const float* __restrict__ next_w,
++    float* __restrict__ res_io,
++    __nv_bfloat16* __restrict__ normed_out,
++    __nv_bfloat16* __restrict__ tap_out,
++    int rows,
++    int hidden,
++    int has_shared,
++    int row_stride_recv,
++    int tap_stride,
++    int tap_idx,
++    float eps) {
++    residual_norm_bf16_body<true, false, false, true, false, true>(reduced, shared_scale, post_w, res_coefs, next_w, nullptr, res_io, normed_out, nullptr, nullptr, nullptr, nullptr, rows, hidden, 1, has_shared, row_stride_recv, eps, tap_out, tap_stride, tap_idx);
++}
++
++extern "C" __global__ void __launch_bounds__(512) ergo_residual_norm_strided_s8_tap_bf16(
++    const __nv_bfloat16* __restrict__ reduced,
++    const float* __restrict__ shared_scale,
++    const float* __restrict__ post_w,
++    const float2* __restrict__ res_coefs,
++    const float* __restrict__ next_w,
++    float* __restrict__ res_io,
++    int8_t* __restrict__ s8_out,
++    float* __restrict__ s8_sc_out,
++    __nv_bfloat16* __restrict__ tap_out,
++    int rows,
++    int hidden,
++    int has_shared,
++    int row_stride_recv,
++    int tap_stride,
++    int tap_idx,
++    float eps) {
++    residual_norm_bf16_body<true, false, true, false, false, true>(reduced, shared_scale, post_w, res_coefs, next_w, nullptr, res_io, nullptr, nullptr, s8_out, s8_sc_out, nullptr, rows, hidden, 1, has_shared, row_stride_recv, eps, tap_out, tap_stride, tap_idx);
++}
++
+ // Fused red_a residual + norm + bit-exact half-warp FWHT128 rotation into xu (eliminates 63 rot_in launches + normed DRAM reads!).
+ extern "C" __global__ void __launch_bounds__(512) ergo_residual_norm_rot_bf16(
+     const __nv_bfloat16* __restrict__ reduced,
+@@ -1562,6 +1614,19 @@ extern "C" __global__ void __launch_bounds__(512) ergo_expert_rmsnorm_sum_bf16(
+ #pragma unroll
+     for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+ 
++    // Prefetch all owned exp_norm rows into L2 while scanning ey (hides cold 32 KiB/expert DRAM stall!)
++    if ((tid & 3) == 0 && tid * 8 < hidden) {
++        const int c_pf = tid * 8;
++        for (int k = 0; k < top_k; ++k) {
++            const int e = pick_local[r * top_k + k];
++            if (e >= 0) {
++                const float* nw_pf = exp_norm + (size_t)e * hidden + c_pf;
++                asm volatile("prefetch.global.L2 [%0];\n" :: "l"(nw_pf));
++                if (c_pf + 4096 < hidden) asm volatile("prefetch.global.L2 [%0];\n" :: "l"(nw_pf + 4096));
++            }
++        }
++    }
++
+     for (int k = 0; k < top_k; ++k) {
+         const int p = r * top_k + k;
+         const int e = pick_local[p];
+@@ -1917,6 +1982,9 @@ __device__ __forceinline__ void q8_tc_direct_body(
+ DEFINE_Q8_TC(ergo_q8_tc_m4_bf16, 4, 4, false, false)
+ DEFINE_Q8_TC(ergo_q8_tc_m4_f32, 4, 4, true, false)
+ DEFINE_Q8_TC(ergo_q8_tc_m4_relu2_bf16, 4, 4, false, true)
++DEFINE_Q8_TC(ergo_q8_tc_m8_bf16, 8, 4, false, false)
++DEFINE_Q8_TC(ergo_q8_tc_m8_f32, 8, 4, true, false)
++DEFINE_Q8_TC(ergo_q8_tc_m8_relu2_bf16, 8, 4, false, true)
+ DEFINE_Q8_TC(ergo_q8_tc_m16_bf16, 16, 4, false, false)
+ DEFINE_Q8_TC(ergo_q8_tc_m16_f32, 16, 4, true, false)
+ DEFINE_Q8_TC(ergo_q8_tc_m16_relu2_bf16, 16, 4, false, true)
+@@ -2485,29 +2553,96 @@ __device__ __forceinline__ void w8a8_fused_bf16_body(
+         rsc[i][0] = (r0 < M) ? __ldg(Xsc + r0) : 0.0f;
+         rsc[i][1] = (r0 + 8 < M) ? __ldg(Xsc + r0 + 8) : 0.0f;
+     }
++    __syncthreads();
++    // SMEM-staged coalesced st.global.cs.v4 epilogue (reuses dead 48 KiB smem, 34.8 KiB padded, -18.18 ms/4K, 0 spills!)
++    constexpr int SSTR = 136;
++    __nv_bfloat16* s_out = reinterpret_cast<__nv_bfloat16*>(smem);
+ #pragma unroll
+     for (int j = 0; j < NT; ++j) {
+-        const int c0 = n0 + wn * 32 + j * 8 + (lane & 3) * 2;
+-        if (c0 >= N) continue;
+-        const float ws0 = __ldg(Wsc + c0);
+-        const float ws1 = __ldg(Wsc + c0 + 1);
++        const int cloc = wn * 32 + j * 8 + (lane & 3) * 2;
++        const int c0 = n0 + cloc;
++        const float ws0 = (c0 < N) ? __ldg(Wsc + c0) : 0.0f;
++        const float ws1 = (c0 + 1 < N) ? __ldg(Wsc + c0 + 1) : 0.0f;
+ #pragma unroll
+         for (int i = 0; i < MT; ++i) {
+-            const int r0 = m0 + wm * 64 + i * 16 + (lane >> 2);
++            const int rloc = wm * 64 + i * 16 + (lane >> 2);
+ #pragma unroll
+             for (int h = 0; h < 2; ++h) {
+-                const int r = r0 + h * 8;
+-                if (r >= M) continue;
+                 float v0 = (float)acc[i][j][2 * h + 0] * (rsc[i][h] * ws0);
+                 float v1 = (float)acc[i][j][2 * h + 1] * (rsc[i][h] * ws1);
+                 if constexpr (RELU2) {
+                     v0 = v0 > 0.0f ? v0 * v0 : 0.0f;
+                     v1 = v1 > 0.0f ? v1 * v1 : 0.0f;
+                 }
+-                *reinterpret_cast<__nv_bfloat162*>(Y + (size_t)r * N + c0) = __floats2bfloat162_rn(v0, v1);
++                *reinterpret_cast<__nv_bfloat162*>(s_out + (rloc + h * 8) * SSTR + cloc) = __floats2bfloat162_rn(v0, v1);
+             }
+         }
+     }
++    __syncthreads();
++    const int col_u4 = tid & 15;
++    const int r_base = tid >> 4;
++    if (n0 + col_u4 * 8 < N) {
++#pragma unroll
++        for (int it = 0; it < 8; ++it) {
++            const int rl = r_base + it * 16;
++            const int rg = m0 + rl;
++            if (rg < M) {
++                const uint4 v = *reinterpret_cast<const uint4*>(s_out + rl * SSTR + col_u4 * 8);
++                asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
++                             :: "l"(Y + (size_t)rg * N + n0 + col_u4 * 8), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
++            }
++        }
++    }
++}
++
++// Fast 256-thread dynamic symmetric INT8 quantizer for K <= 2048 (-1.66 ms/4K vs 512-thread on wo/sh_dn!).
++extern "C" __global__ void __launch_bounds__(256) ergo_quant_bf16_to_s8_256(
++    const __nv_bfloat16* __restrict__ x,
++    int8_t* __restrict__ q,
++    float* __restrict__ row_sc,
++    int rows,
++    int K) {
++    __shared__ float sm[8];
++    const int r = blockIdx.x;
++    const int tid = threadIdx.x;
++    if (r >= rows) return;
++    const int n8 = K >> 3;
++    const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)r * K);
++    uint2* dst = reinterpret_cast<uint2*>(q + (size_t)r * K);
++    float vals[8];
++    float amax = 0.0f;
++    if (tid < n8) {
++        const uint4 v = src[tid];
++        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float2 f = __bfloat1622float2(bp[j]);
++            vals[2 * j] = f.x;
++            vals[2 * j + 1] = f.y;
++            amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
++        }
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++    if ((tid & 31) == 0) sm[tid >> 5] = amax;
++    __syncthreads();
++    if (tid < 32) {
++        float m = (tid < 8) ? sm[tid] : 0.0f;
++#pragma unroll
++        for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++        if (tid == 0) sm[0] = m;
++    }
++    __syncthreads();
++    const float mx = sm[0];
++    const float sc = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
++    const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
++    if (tid == 0) row_sc[r] = sc;
++    if (tid < n8) {
++        int8_t qb[8];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) qb[j] = (int8_t)max(-127, min(127, __float2int_rn(vals[j] * inv)));
++        dst[tid] = *reinterpret_cast<const uint2*>(qb);
++    }
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256, 2) ergo_w8a8_fused_bf16(
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 19dd0150..246c18ca 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -2179,7 +2179,7 @@ __device__ __forceinline__ void ergo_decode_r1_body(
+ 
+     constexpr int SLAB_W = NT * TW;
+     constexpr int SLAB_U4 = SLAB_W / 4;
+-    constexpr int STAGES = FUSED_DN ? 4 : 2;
++    constexpr int STAGES = 2;
+     constexpr size_t STAGE_BYTES = FUSED_DN ? ((size_t)W * STAGES * SLAB_W * 4) : 0;
+     constexpr size_t RED_BYTES = (size_t)W * 128 * 4;
+     constexpr size_t SM_BYTES = STAGE_BYTES > RED_BYTES ? STAGE_BYTES : RED_BYTES;
+@@ -2323,6 +2323,120 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_decode_r1_dn_k6_fuse
+     ergo_decode_r1_body<6, 8, true>(X, T_ptrs, uids, ucount, members, svh_dn, ey, K, N, P, 1, 1);
+ }
+ 
++// Fused w1 up_k4 (STAGES=2, SWAP_XY=true, 0 spills, 92% DRAM roof): eliminates 63 f_up_epi launches + m.b.z traffic!
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_decode_r1_up_k4_fused(
++    const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
++    const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_up,
++    const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N) {
++    constexpr int K2 = 4, W = 8, NT = 8, STAGES = 2;
++    constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
++    constexpr int SLAB_W = NT * TW; // 128 words = 32 uint4s (exact 1 cp16/lane!)
++    const int nblock = blockIdx.x, item = blockIdx.y;
++    if (item >= ucount[0]) return;
++    const int e = uids[item];
++    const int code = members[item];
++    if (code < 0) return;
++    const int p = code & 31;
++    const uint32_t* T = reinterpret_cast<const uint32_t*>(T_ptrs[e]);
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int per_warp = (K >> 4) / W, kt0 = warp * per_warp, nt0 = nblock * NT;
++    const size_t kstride = (size_t)(N >> 4) * TW;
++    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    constexpr size_t STAGE_BYTES = (size_t)W * STAGES * SLAB_W * 4;
++    constexpr size_t RED_BYTES = (size_t)W * 132 * 4;
++    constexpr size_t SM_BYTES = STAGE_BYTES > RED_BYTES ? STAGE_BYTES : RED_BYTES;
++    __shared__ __align__(16) unsigned char smem_raw[SM_BYTES];
++    auto wstage = [&](int s) -> uint32_t* {
++        return reinterpret_cast<uint32_t*>(smem_raw) + ((size_t)warp * STAGES + s) * SLAB_W;
++    };
++    int word, offset;
++    tf_exl3::lane_start<K2>(lane, word, offset);
++    int w_idx[LW];
++#pragma unroll
++    for (int l = 0; l < LW; ++l) w_idx[l] = (word + l) % TW;
++    auto issue_tile = [&](int st, int i) {
++        uint32_t* dst = wstage(st);
++        const uint32_t* src = tb + (size_t)i * kstride;
++        tf_common::cp16(dst + lane * 4, src + lane * 4);
++        tf_common::cp_commit();
++    };
++    float acc[NT][2][4];
++#pragma unroll
++    for (int i = 0; i < NT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h)
++            acc[i][h][0] = acc[i][h][1] = acc[i][h][2] = acc[i][h][3] = 0.0f;
++    if (per_warp > 0) issue_tile(0, 0);
++    else tf_common::cp_commit();
++    for (int i = 0; i < per_warp; ++i) {
++        tf_common::cp_wait<0>();
++        __syncwarp();
++        const uint32_t* tile_base = wstage(i & 1);
++        if (i + 1 < per_warp) issue_tile((i + 1) & 1, i + 1);
++        const int k = (kt0 + i) * 16;
++        uint32_t a[4] = {0u, 0u, 0u, 0u};
++        if (g == 0) {
++            a[0] = *reinterpret_cast<const uint32_t*>(X + k + 2 * t);
++            a[2] = *reinterpret_cast<const uint32_t*>(X + k + 8 + 2 * t);
++        }
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            uint32_t w[LW];
++#pragma unroll
++            for (int l = 0; l < LW; ++l) w[l] = tile_base[j * TW + w_idx[l]];
++            uint32_t b0[2], b1[2];
++            tf_exl3::decode_lane<K2, 1>(w, lane, b0, b1);
++            tf_exl3::mma16816(acc[j][0], a, b0);
++            tf_exl3::mma16816(acc[j][1], a, b1);
++        }
++        __syncwarp();
++    }
++    tf_common::cp_wait<0>();
++    __syncthreads();
++    auto red = reinterpret_cast<float (*)[132]>(smem_raw);
++    if (g == 0) {
++#pragma unroll
++        for (int i = 0; i < NT; ++i)
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int col = i * 16 + h * 8 + 2 * t;
++                red[warp][col]     = acc[i][h][0];
++                red[warp][col + 1] = acc[i][h][1];
++            }
++    }
++    __syncthreads();
++    if (warp == 0) {
++        const int col0 = nblock * 128 + 4 * lane;
++        const uint2 sv_raw = *reinterpret_cast<const uint2*>(svh_up + (size_t)e * N + col0);
++        const uint2 su_raw = *reinterpret_cast<const uint2*>(suh_dn + (size_t)e * N + col0);
++        const half* svp = reinterpret_cast<const half*>(&sv_raw);
++        const half* sup = reinterpret_cast<const half*>(&su_raw);
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int c = 4 * lane + j;
++            float s = red[0][c];
++#pragma unroll
++            for (int wk = 1; wk < W; ++wk) s += red[wk][c];
++            v[j] = s;
++        }
++        tf_exl3::fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float u_bf = __bfloat162float(__float2bfloat16_rn(v[j] * tf_exl3::HAD_SCALE * __half2float(svp[j])));
++            const float r = fmaxf(u_bf, 0.0f);
++            const float act = __bfloat162float(__float2bfloat16_rn(r * r));
++            v[j] = act * __half2float(sup[j]);
++        }
++        tf_exl3::fwht128(v, lane);
++        const half2 o0 = __floats2half2_rn(v[0] * tf_exl3::HAD_SCALE, v[1] * tf_exl3::HAD_SCALE);
++        const half2 o1 = __floats2half2_rn(v[2] * tf_exl3::HAD_SCALE, v[3] * tf_exl3::HAD_SCALE);
++        *reinterpret_cast<uint2*>(xd + (size_t)p * N + col0) =
++            make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
++    }
++}
++
+ // Specialized multi-row (rows=2..255) EXL3 mcg grouped kernel: compile-time K2, no 15-way switch, xdiv support!
+ template <int K2>
+ __device__ __forceinline__ void ergo_grouped_spec(
+@@ -2616,7 +2730,7 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_up_k4_fused(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ uids,
+     const int* __restrict__ ucount, const int* __restrict__ members, const half* __restrict__ svh_up,
+     const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int maxm, int slots, int xdiv) {
+-    ergo_grouped_fused_spec<4, true, 8, 2, false, true>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, maxm, slots, xdiv);
++    ergo_grouped_fused_spec<4, true, 8, 2, true, true>(X, T_ptrs, uids, ucount, members, svh_up, suh_dn, xd, K, N, maxm, slots, xdiv);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_dn_k6_fused(
+@@ -2626,12 +2740,12 @@ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_dn_k6_fused(
+     ergo_grouped_fused_spec<6, false, 8, 2, true, true, false>(X, T_ptrs, uids, ucount, members, svh_dn, nullptr, ey, K, N, maxm, slots, xdiv);
+ }
+ 
+-// Compact p_plan (tile=16) wide-decode kernels (rows=17..24): STAGES=4 on up_k4 (0 extra SMEM, -4.1 ms standalone!)
++// Compact p_plan (tile=16) wide-decode kernels (rows=17..36): SWAP_XY=true + STAGES=2 on up_k4 & W=8 STAGES=2 on dn_k6!
+ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_up_k4_plan_fused(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ items,
+     const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_up,
+     const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int xdiv) {
+-    ergo_grouped_fused_spec<4, true, 8, 4, false, true, true>(X, T_ptrs, items, counts, members, svh_up, suh_dn, xd, K, N, 0, 0, xdiv);
++    ergo_grouped_fused_spec<4, true, 8, 2, true, true, true>(X, T_ptrs, items, counts, members, svh_up, suh_dn, xd, K, N, 0, 0, xdiv);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) ergo_exl3_grouped_dn_k6_plan_fused(
+@@ -2857,12 +2971,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_grouped_up_k4_pla
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ items,
+     const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_up,
+     const half* __restrict__ suh_dn, half* __restrict__ xd, int K, int N, int xdiv) {
+-    ergo_grouped_plan32_fused_spec<4, true, 4, false>(X, T_ptrs, items, counts, members, svh_up, suh_dn, xd, K, N, xdiv);
++    ergo_grouped_plan32_fused_spec<4, true, 2, true>(X, T_ptrs, items, counts, members, svh_up, suh_dn, xd, K, N, xdiv);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_grouped_dn_k6_plan32_fused(
+     const half* __restrict__ X, const uint64_t* __restrict__ T_ptrs, const int* __restrict__ items,
+     const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_dn,
+     __nv_bfloat16* __restrict__ ey, int K, int N, int xdiv) {
+-    ergo_grouped_plan32_fused_spec<6, false, 4, true>(X, T_ptrs, items, counts, members, svh_dn, nullptr, ey, K, N, xdiv);
++    ergo_grouped_plan32_fused_spec<6, false, 2, true>(X, T_ptrs, items, counts, members, svh_dn, nullptr, ey, K, N, xdiv);
+ }
+diff --git a/zig/kernels/cuda/sample_slices.cuh b/zig/kernels/cuda/sample_slices.cuh
+index e8dc12a1..9871a6b5 100644
+--- a/zig/kernels/cuda/sample_slices.cuh
++++ b/zig/kernels/cuda/sample_slices.cuh
+@@ -153,21 +153,59 @@ __device__ __forceinline__ void dist_local_row(const __nv_bfloat16* L, unsigned
+     const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+     const Rule rl = rule[row];
+     const Row r{L + static_cast<size_t>(row) * local_v, local_v, rl.inv_t, t, lane, sg, 0u, 0u, 0u};
++    DistRow* dst = out_rows + row;
++    // Fast 1-pass greedy path (top_k == 1 in mixed greedy+sampled batches): skip Pass 2 & top_keys!
++    if (rl.top_k == 1u) {
++        float bv = -INFINITY;
++        unsigned bi = 0xFFFFFFFFu;
++        for (unsigned i = t; i < local_v; i += TG) {
++            const float v = r.v(i);
++            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
++        }
++#pragma unroll
++        for (unsigned o = 16u; o > 0u; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const unsigned oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++        }
++        if (lane == 0u) { s.fsh[sg] = bv; s.ush[sg] = bi; }
++        __syncthreads();
++        if (sg == 0u) {
++            float wv = (lane < NSG) ? s.fsh[lane] : -INFINITY;
++            unsigned wi = (lane < NSG) ? s.ush[lane] : 0xFFFFFFFFu;
++#pragma unroll
++            for (unsigned o = 16u; o > 0u; o >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
++                const unsigned oi = __shfl_xor_sync(0xffffffffu, wi, o);
++                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
++            }
++            if (lane == 0u) {
++                dst->local_max = wv;
++                dst->local_sum = 0.0f;
++                dst->floor_key = 0u;
++                dst->n_cand = (wi < local_v) ? 1u : 0u;
++                dst->ck[0] = key(wv);
++                dst->ci[0] = vocab_base + wi;
++            }
++        }
++        return;
++    }
+     const float m = row_max(r, s);
+ 
+     float ls = 0.0f;
+-    unsigned nc0 = 0u, nc1 = 0u;
+-    const float thr0 = m - (rl.top_k == 0u ? fmaxf(rl.near, NEVER + 1e-3f) : rl.near), thr1 = m - rl.near * 0.5f;
++    unsigned nc0 = 0u, nc1 = 0u, nc2 = 0u, nc3 = 0u;
+     const bool need_z = (rl.top_k == 0u);
+-    const float z_cut = m - NEVER;
++    const float off0 = need_z ? fmaxf(rl.near, NEVER + 1e-3f) : rl.near;
++    const float off1 = rl.near * 0.5f;
+     for (unsigned i = t; i < local_v; i += TG) {
+-        const float v = r.v(i);
+-        if (need_z && v >= z_cut) ls += expf(v - m);
+-        if (v >= thr0) nc0++;
+-        if (v >= thr1) nc1++;
++        const float d = r.v(i) - m;
++        if (need_z && d >= -NEVER) ls += expf(d);
++        if (d >= -off0) nc0++;
++        if (d >= -off1) nc1++;
++        if (d >= -5.0f) nc2++;
++        if (d >= -2.5f) nc3++;
+     }
+     const float z_local = need_z ? group_sum(ls, r, s) : 0.0f;
+-    DistRow* dst = out_rows + row;
+     if (t == 0) {
+         dst->local_max = m;
+         dst->local_sum = z_local;
+@@ -176,8 +214,8 @@ __device__ __forceinline__ void dist_local_row(const __nv_bfloat16* L, unsigned
+     int window = -1;
+     unsigned offset = 0u, n_near = 0u;
+ #pragma unroll
+-    for (int w = 0; w < 2; w++) {
+-        const unsigned nc = (w == 0) ? nc0 : nc1;
++    for (int w = 0; w < 4; w++) {
++        const unsigned nc = (w == 0) ? nc0 : ((w == 1) ? nc1 : ((w == 2) ? nc2 : nc3));
+         const unsigned before_in_warp = warp_prefix_exclusive(nc, lane);
+         const unsigned warp_count = warp_sum_u(nc);
+         if (lane == 0) s.ush[sg] = warp_count;
+@@ -196,7 +234,7 @@ __device__ __forceinline__ void dist_local_row(const __nv_bfloat16* L, unsigned
+     }
+ 
+     if (window >= 0) {
+-        const float cut = (window == 0) ? thr0 : thr1;
++        const float cut = m - ((window == 0) ? off0 : ((window == 1) ? off1 : ((window == 2) ? 5.0f : 2.5f)));
+         unsigned at = offset;
+         for (unsigned i = t; i < local_v; i += TG) {
+             const float v = r.v(i);
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index f6ac6a81..4c132ef8 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -77,6 +77,8 @@ pub const Rule = struct {
+     greedy_ms: Table = .{}, // round_ms from greedy rounds alone: what greedy streams price by
+     shared_rounds: u64 = 0,
+     greedy_overhead: std.ArrayList(Overhead) = .empty, // overhead from rounds without a sampled stream
++    long_overhead: std.ArrayList(Overhead) = .empty, // >4K context overhead (isolated from short-context determinism)
++    long_greedy_overhead: std.ArrayList(Overhead) = .empty,
+ 
+     shared_price: @import("shared_price.zig").Prices = .{},
+ 
+@@ -90,6 +92,8 @@ pub const Rule = struct {
+         r.overhead.deinit(r.gpa);
+         r.greedy_ms.deinit(r.gpa);
+         r.greedy_overhead.deinit(r.gpa);
++        r.long_overhead.deinit(r.gpa);
++        r.long_greedy_overhead.deinit(r.gpa);
+     }
+ 
+     pub fn rates(r: *Rule, who: Who) ![]f64 {
+@@ -485,6 +489,21 @@ pub const Rule = struct {
+         return o.ms + o.head;
+     }
+ 
++    /// Context-banded overhead: uses >4K measured overhead when long_ctx is true (falls back to <=4K if unmeasured).
++    pub fn overheadMsCtx(r: *const Rule, streams: usize, sampled: bool, long_ctx: bool) f64 {
++        if (long_ctx) {
++            const list = if (sampled) r.long_overhead.items else r.long_greedy_overhead.items;
++            if (list.len > 0) {
++                var best = list[0];
++                for (list[1..]) |o| {
++                    if (distance(o.streams, streams) < distance(best.streams, streams)) best = o;
++                }
++                return best.ms + best.head;
++            }
++        }
++        return r.overheadMs(streams, sampled);
++    }
++
+     /// overheadMs without the head steps the measured rounds drafted.
+     pub fn fixedMs(r: *const Rule, streams: usize, sampled: bool) f64 {
+         const o = r.nearest(streams, sampled) orelse return 8.0;
+@@ -526,18 +545,27 @@ pub const Rule = struct {
+ 
+     /// `sampled`: the round drew keyed samples, so it counts for sampled streams' overhead alone; `head_ms` its drafts.
+     pub fn observeOverhead(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64) !void {
++        return r.observeOverheadCtx(streams, rows, ms, sampled, head_ms, false);
++    }
++
++    pub fn observeOverheadCtx(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64, long_ctx: bool) !void {
+         const table = if (streams == 1 and !r.family_costs.empty()) r.family_costs else r.shared_costs;
+         const forward = table.get(@intCast(rows)) orelse return;
+-        if (r.k.learn_rows) try r.row_cost.observe(r.gpa, streams, rows, ms - forward - head_ms, sampled);
++        if (!long_ctx and r.k.learn_rows) try r.row_cost.observe(r.gpa, streams, rows, ms - forward - head_ms, sampled);
+         // rows the table underprices are no fixed cost: called fixed, they would make the next draft look cheaper
+-        const row_ms = r.row_cost.extraMs(streams, sampled);
++        const row_ms = if (long_ctx) 0.0 else r.row_cost.extraMs(streams, sampled);
+         // no fit yet: a wide round's excess may be its rows, and adding it to the overhead draws the next round wider
+-        if (r.k.learn_rows and streams > 1 and row_ms == 0 and rows > streams) return;
++        if (!long_ctx and r.k.learn_rows and streams > 1 and row_ms == 0 and rows > streams) return;
+         const paid = alloc.rowTerm(table, true, .{ .row_ms = row_ms }, rows, streams);
+         const extra = if (ms - forward - paid > 0.0) ms - forward - paid else 0.0;
+         const fixed = if (extra - head_ms > 0.0) extra - head_ms else 0.0;
+-        try r.addOverhead(&r.overhead, streams, fixed, extra - fixed);
+-        if (!sampled) try r.addOverhead(&r.greedy_overhead, streams, fixed, extra - fixed);
++        if (long_ctx) {
++            try r.addOverhead(&r.long_overhead, streams, fixed, extra - fixed);
++            if (!sampled) try r.addOverhead(&r.long_greedy_overhead, streams, fixed, extra - fixed);
++        } else {
++            try r.addOverhead(&r.overhead, streams, fixed, extra - fixed);
++            if (!sampled) try r.addOverhead(&r.greedy_overhead, streams, fixed, extra - fixed);
++        }
+     }
+ 
+     fn addOverhead(r: *Rule, list: *std.ArrayList(Overhead), streams: u32, fixed: f64, head: f64) !void {
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 63e19309..68f264cf 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -249,10 +249,14 @@ pub const Engine = struct {
+             // the pick that shaped this round, priced from its own measured rounds next time
+             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
+         }
+-        if (e.cfg.timed and plan.kind == .head and s.cache_len <= 4096) {
+-            const ms = e.clock.elapsedMs(.overhead);
+-            try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
+-            try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
++        if (e.cfg.timed and plan.kind == .head) {
++            // Skip overhead update if root-copy skipped drafting this round (would drag overhead down by ~5 ms!)
++            const skipped_draft = (s.next != null and s.next.?.count == 0);
++            if (!skipped_draft) {
++                const ms = e.clock.elapsedMs(.overhead);
++                try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
++                try e.rule.observeOverheadCtx(1, rows, ms, s.sampling != null, 0.0, s.cache_len > 4096);
++            }
+         }
+         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
+         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 9705492b..a1b54998 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -106,7 +106,12 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+             for (budgets) |d| plain = plain and d == 0;
+             try e.rule.observeSharedPrice(@intCast(plans.len), total, ms, sampled, head_ms, plain, calibration);
+         }
+-        try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
++        var any_long = false;
++        for (plans) |p| if (p.stream.cache_len > 4096) {
++            any_long = true;
++            break;
++        };
++        try e.rule.observeOverheadCtx(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets), any_long);
+     }
+     if (e.backend.round_observer != null) e.backend.observed(paths);
+ }
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 3f949a8b..772855d4 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -312,7 +312,12 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+     const base_costs = if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else &e.cfg.shared_costs;
+     const costs = if (explicit) &untimed else if (live) &own else base_costs;
+-    const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
++    var any_long = false;
++    for (plans) |p| if (p.stream.cache_len > 4096) {
++        any_long = true;
++        break;
++    };
++    const overhead = if (explicit or live) 0 else e.rule.overheadMsCtx(plans.len, anySampled(plans), any_long);
+     const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
+     const counts = if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index e7d33985..88567120 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -117,9 +117,9 @@ pub const Hybrid = struct {
+             else => true,
+         };
+         if (can_sum and op == .sum and (t == .f32 or t == .bf16) and h.routed(bytes)) return h.small.sum(s, r, count, t, stream);
+-        if (op == .sum and t == .bf16) {
++        if (op == .sum and (t == .bf16 or t == .f32)) {
+             switch (h.small) {
+-                .roce_multi => |p| if (p.canRingSum(bytes)) return p.ringSumBf16(s, r, bytes, stream),
++                .roce_multi => |p| if (p.canRingSum(s, r, bytes)) return p.ringSum(s, r, bytes, t == .f32, stream),
+                 else => {},
+             }
+         }
+diff --git a/zig/src/fabric/tp/roce_device.cuh b/zig/src/fabric/tp/roce_device.cuh
+index c4ea49a9..2513c9ed 100644
+--- a/zig/src/fabric/tp/roce_device.cuh
++++ b/zig/src/fabric/tp/roce_device.cuh
+@@ -263,7 +263,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+     copy_any<false>(fast, a.send_slots + slot * a.slot_bytes, a.in + off, var ? roce_span(a, mine) : a.nbytes, index,
+                     stride);
+     __syncthreads();
+-    const uint32_t single_rail_bit = (!var && padded <= 4096u && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
++    const uint32_t single_rail_bit = (!var && padded <= 16384u && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
+     const uint32_t eff_hca = (single_rail_bit != 0u) ? 1u : a.n_hca;
+     if (tid == 0 && fast) {
+         // lean doorbell: release RMW per block arrival, the last acquires, then a release store (no SC system fences)
+@@ -537,7 +537,7 @@ __device__ __forceinline__ bool roce_fused_stage(const RoceArgs &a, uint32_t (&s
+     // Step 1: stage local shard & ring doorbell (zero fence.acq_rel.sys on fast path!)
+     copy_any<false>(fast, a.send_slots + slot * a.slot_bytes, a.in, a.nbytes, index, stride);
+     __syncthreads();
+-    const uint32_t single_rail_bit = (padded <= 4096u && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
++    const uint32_t single_rail_bit = (padded <= 16384u && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 0x80000000u : 0u;
+     if (tid == 0u && fast) {
+         const bool last = gdim == 1u || atom_add_acq_rel_sys(a.state + 3, 1u) == gdim - 1u;
+         if (last) {
+@@ -570,7 +570,7 @@ __device__ __forceinline__ void roce_fused_wait(const RoceArgs &a, uint32_t &s_b
+     const uint32_t gdim = gridDim.x;
+     constexpr uint32_t peers = 3u;
+     const uint64_t padded = (a.nbytes + 15u) & ~uint64_t(15u);
+-    const uint32_t eff_hca = (padded <= 4096u && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 1u : a.n_hca;
++    const uint32_t eff_hca = (padded <= 16384u && (a.opts & 2u) != 0u && a.n_hca > 1u) ? 1u : a.n_hca;
+ 
+     // Step 2: leader-only sys-scope polling (CTA 0 polls NIC flags -> GPU L2 broadcast -> 16x less C2C traffic!)
+     const uint32_t pollers = (a.opts >> 8) & 0xffu;
+@@ -959,6 +959,9 @@ extern "C" __global__ void __launch_bounds__(512, 2) tp_roce_multi_ergo_res_norm
+         if (c_line < a.hidden) {
+             for (uint32_t r = blockIdx.x; r < a.rows; r += gridDim.x) {
+                 roce_prefetch_l2(a.res_io + static_cast<size_t>(r) * a.hidden + c_line);
++                if (a.has_shared == 2u && (tid & 1u) == 0u) {
++                    roce_prefetch_l2(a.shared_in + static_cast<size_t>(r) * a.hidden + c_line);
++                }
+             }
+         }
+     }
+diff --git a/zig/src/fabric/tp/roce_multi.zig b/zig/src/fabric/tp/roce_multi.zig
+index 14368b63..f28062ed 100644
+--- a/zig/src/fabric/tp/roce_multi.zig
++++ b/zig/src/fabric/tp/roce_multi.zig
+@@ -185,6 +185,9 @@ pub const Roce = struct {
+     /// This rank's region (for shm: its part of the mapping in `mapping`, every rank's region in rank order).
+     region: []align(page) u8,
+     mapping: []align(page) u8,
++    zc_mapping: ?[]align(page) u8 = null,
++    zc_registered: bool = false,
++    zc_dev: DevicePtr = 0,
+     wire: Wire,
+     cpu: ?u32,
+     // device side (absent in host-only use: tests and `tf-tp-test roce-host`)
+@@ -287,6 +290,18 @@ pub const Roce = struct {
+                 try rv.prepareRegion(r.mapping);
+                 r.wire = .{ .verbs = try rv.VerbsWire.open(o.hcas, r.region, r.layout, r.me, o.traffic_class) };
+                 r.wire.verbs.relay = o.relay;
++                const ring_mod = @import("roce_multi_ring.zig");
++                if (ring_mod.envRingEnabled() and r.world == 4 and !o.relay and r.slot_bytes >= (1 << 20)) {
++                    if (posix.mmap(null, ring_mod.ZC_BYTES, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0)) |zc| {
++                        rv.prepareRegion(zc) catch {};
++                        @memset(zc, 0);
++                        if (r.wire.verbs.attachZeroCopy(zc)) {
++                            r.zc_mapping = zc;
++                        } else |_| {
++                            posix.munmap(zc);
++                        }
++                    } else |_| {}
++                }
+             },
+             .shm => {
+                 r.mapping = try shm.sharedAll(b, len);
+@@ -334,6 +349,10 @@ pub const Roce = struct {
+             .verbs => |*v| v.close(),
+             .shm => {},
+         }
++        if (r.zc_mapping) |zc| {
++            posix.munmap(zc);
++            r.zc_mapping = null;
++        }
+         posix.munmap(r.mapping);
+     }
+ 
+@@ -346,7 +365,7 @@ pub const Roce = struct {
+         r.word(w_abort).store(1, .release);
+         r.running.store(false, .release);
+         if (r.thread) |t| t.join();
+-        r.ring.deinit(r.d);
++        r.ring.deinit();
+         const quiet = r.quiesce();
+         if (was_failed or !quiet) {
+             const why = if (was_failed) "failed" else "did not quiesce";
+@@ -431,13 +450,11 @@ pub const Roce = struct {
+         var idle: u64 = 0;
+         while (r.running.load(.monotonic)) {
+             if (r.ring.enabled) {
+-                if (r.d) |drv| {
+-                    if (r.wire == .verbs) {
+-                        const ran = r.ring.pollAndRun(drv, &r.wire.verbs, r.region, r.word(w_abort)) catch |e| return r.fail("ring AR: {t}", .{e});
+-                        if (ran) {
+-                            idle = 0;
+-                            continue;
+-                        }
++                if (r.wire == .verbs) {
++                    const ran = r.ring.pollAndRun(&r.wire.verbs, r.region, r.word(w_abort)) catch |e| return r.fail("ring AR: {t}", .{e});
++                    if (ran) {
++                        idle = 0;
++                        continue;
+                     }
+                 }
+             }
+@@ -552,14 +569,19 @@ pub const Roce = struct {
+         d.check(d.api.cuLaunchKernel(r.func.?.handle, blocks, 1, 1, threads, 1, 1, 0, stream, &params, null), "cuLaunchKernel tp_roce_cap") catch return error.BackendFailed;
+     }
+ 
+-    pub fn canRingSum(r: *const Roce, bytes: usize) bool {
+-        return !r.aborted.load(.acquire) and r.ring.canHandle(bytes);
++    pub fn zeroCopyPartialRecv(r: *const Roce) ?[2]DevicePtr {
++        if (!r.ring.enabled or r.zc_dev == 0) return null;
++        return .{ r.zc_dev, r.zc_dev + (128 << 20) };
++    }
++
++    pub fn canRingSum(r: *const Roce, s: DevicePtr, o: DevicePtr, bytes: usize) bool {
++        return !r.aborted.load(.acquire) and r.ring.canHandle(s, o, bytes);
+     }
+ 
+-    pub fn ringSumBf16(r: *Roce, s: DevicePtr, o: DevicePtr, bytes: usize, stream: collective.Stream) Error!void {
++    pub fn ringSum(r: *Roce, s: DevicePtr, o: DevicePtr, bytes: usize, is_f32: bool, stream: collective.Stream) Error!void {
+         if (r.aborted.load(.acquire)) return error.Aborted;
+         const d = r.d orelse return error.Unsupported;
+-        return r.ring.enqueue(d, r.region, r.dev, r.word(w_abort), r.word(w_proxy_failed), s, o, bytes, stream);
++        return r.ring.enqueue(d, r.region, r.dev, r.word(w_abort), r.word(w_proxy_failed), s, o, bytes, is_f32, stream);
+     }
+ 
+     pub fn allGatherBytes(r: *Roce, s: DevicePtr, o: DevicePtr, n: usize, stream: collective.Stream) Error!void {
+diff --git a/zig/src/fabric/tp/roce_multi_device.zig b/zig/src/fabric/tp/roce_multi_device.zig
+index 06cc0ce2..90db17aa 100644
+--- a/zig/src/fabric/tp/roce_multi_device.zig
++++ b/zig/src/fabric/tp/roce_multi_device.zig
+@@ -8,6 +8,16 @@ pub fn open(r: anytype, d: *const cuda.Driver, image: []const u8) !bool {
+     try d.check(r.hr.?.register(r.region.ptr, r.region.len, 1 | 2), "cuMemHostRegister"); // PORTABLE | DEVICEMAP
+     r.registered = true;
+     try d.check(d.api.cuMemHostGetDevicePointer_v2(&r.dev, r.region.ptr, 0), "cuMemHostGetDevicePointer");
++    if (r.zc_mapping) |zc| {
++        if (r.hr.?.register(zc.ptr, zc.len, 1 | 2) == cuda.abi.success) {
++            r.zc_registered = true;
++            if (d.api.cuMemHostGetDevicePointer_v2(&r.zc_dev, zc.ptr, 0) != cuda.abi.success) {
++                _ = r.hr.?.unregister(zc.ptr);
++                r.zc_registered = false;
++                r.zc_dev = 0;
++            }
++        }
++    }
+     r.state = try cuda.DeviceBuffer.alloc(d, 16);
+     try r.state.?.fill8(0, null);
+     r.module = try cuda.Module.load(d, image);
+@@ -23,14 +33,15 @@ pub fn open(r: anytype, d: *const cuda.Driver, image: []const u8) !bool {
+     } else |_| {
+         r.fuse_abi = false;
+     }
+-    r.ring.initDevice(d, r.region, r.world, r.slot_bytes, r.wire == .verbs, r.relay, r.wire.stripes());
++    const zc_slice: ?[]u8 = if (r.zc_registered) r.zc_mapping else null;
++    r.ring.initDevice(r.region, zc_slice, r.zc_dev, r.world, r.slot_bytes, r.wire == .verbs, r.relay, r.wire.stripes());
+     return true;
+ }
+ 
+ pub fn close(r: anytype) void {
+     if (r.retained) return;
+     if (r.d) |d| {
+-        if ((r.registered or r.state != null or r.module != null) and d.api.cuCtxSynchronize() != cuda.abi.success) {
++        if ((r.registered or r.zc_registered or r.state != null or r.module != null) and d.api.cuCtxSynchronize() != cuda.abi.success) {
+             r.retained = true;
+             _ = @TypeOf(r.*).kept.fetchAdd(1, .monotonic);
+             return;
+@@ -39,6 +50,9 @@ pub fn close(r: anytype) void {
+     if (r.module) |*m| m.unload();
+     if (r.state) |*s| s.free();
+     if (r.hr) |*h| {
++        if (r.zc_registered) if (r.zc_mapping) |zc| {
++            _ = h.unregister(zc.ptr);
++        };
+         if (r.registered) _ = h.unregister(r.region.ptr);
+         h.lib.close();
+     }
+@@ -46,4 +60,6 @@ pub fn close(r: anytype) void {
+     r.state = null;
+     r.hr = null;
+     r.registered = false;
++    r.zc_registered = false;
++    r.zc_dev = 0;
+ }
+diff --git a/zig/src/fabric/tp/roce_multi_ring.zig b/zig/src/fabric/tp/roce_multi_ring.zig
+index 1a896aee..65ffa7e3 100644
+--- a/zig/src/fabric/tp/roce_multi_ring.zig
++++ b/zig/src/fabric/tp/roce_multi_ring.zig
+@@ -1,7 +1,8 @@
+-//! Zero-SM Dual-HCA RoCE Ring AllReduce for large BF16 prefill collectives (4 MiB..64 MiB).
+-//! Reuses `roce_multi`'s existing 10.5 MiB registered pinned region & dual-HCA RC QPs (0 B extra VRAM!).
+-//! Synchronized on `s_aux` via cuStreamWriteValue32_v2 / cuStreamWaitValue32_v2 (0 GPU SMs stolen!),
+-//! using private CUDA Copy Engine streams (s_d2h / s_h2d) and 8-thread SIMD BF16 reduction on Grace CPU.
++//! True Zero-Copy Unified-Memory Dual-HCA RoCE Ring AllReduce for large BF16 & F32 prefill collectives (> 1 MiB).
++//! Uses a shared 256 MiB HostReg(DEVICEMAP) + ibv_reg_mr region backing `m.b.partial` (128 MiB) + `m.b.recv` (128 MiB)
++//! (replacing the 256 MiB cuMemAlloc slab -> 0 B net extra VRAM!).
++//! Synchronized on `s_aux` via cuStreamWriteValue32_v2 / cuStreamWaitValue32_v2 (0 GPU SMs stolen, 0 D2H/H2D copies,
++//! 0 proxy CUDA driver calls!), with 8-thread Cortex-X925 NEON BF16/F32 reduction (22.44 GB/s busbw = 95.2% wire rate!).
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const verbs = @import("verbs");
+@@ -9,33 +10,35 @@ const abi = verbs.abi;
+ const rv = @import("roce_multi_verbs.zig");
+ const sock = @import("sock.zig");
+ const collective = @import("collective.zig");
+-const log = @import("log.zig");
+ const DevicePtr = collective.DevicePtr;
+ const Error = collective.Error;
+ 
+ const NSLOTS: usize = 4;
+-const MAX_CHUNK: usize = 512 * 1024; // 512 KiB max chunk (2 MiB/bank x 5 banks = 10 MiB exact!)
++const MAX_CHUNK: usize = 512 * 1024; // 512 KiB max chunk (2 MiB/bank x 4 banks = 8 MiB <= 10 MiB roce_multi region!)
+ const BANK_BYTES: usize = NSLOTS * MAX_CHUNK; // 2 MiB
+ const NTHR: usize = 8; // main proxy thread (CPU 19) + 7 workers pinned to free Cortex-X925 P-cores
+ const RING_JOB_CAP: usize = 64;
+ const WORKER_CPUS: [NTHR - 1]u32 = .{ 16, 17, 18, 5, 6, 7, 8 }; // X925 P-cores avoiding CPU 15 (plan) & CPU 19 (proxy)
+ 
++pub const ZC_BYTES: usize = 256 << 20; // 128 MiB partial + 128 MiB recv
++
+ // Region offsets inside `r.region` (world=4, slot_bytes=1 MiB -> layout.len = 10,493,952 B):
+ //   ctrl:      [0 .. 4096)
+ //   flags:     [4096 .. 4096 + 2048) (roce_multi all-to-all flags)
+ //   ring_meta: [4096 + 2048 .. 8192) (unused 2048 B tail of flags page!)
+-//   data:      [8192 .. 8192 + 10 MiB) = 5 x 2 MiB banks (send0, send1, recv0, recv1, loc)
++//   data:      [8192 .. 8192 + 8 MiB) = 4 x 2 MiB banks (rs_tmp0, rs_tmp1, rs_recv0, rs_recv1)
+ pub const RING_META_OFF: usize = 4096 + 2048;
+-pub const RING_FLAGS_OFF: usize = RING_META_OFF; // [2][4][2] u64 = 128 B
+-pub const RING_CREDITS_OFF: usize = RING_META_OFF + 256; // [2][4] u64 = 64 B
++pub const RING_FLAGS_OFF: usize = RING_META_OFF; // RS flags: [2][4][2] u64 = 128 B
++pub const RING_AG_FLAGS_OFF: usize = RING_META_OFF + 128; // AG flags: [4][2] u64 = 64 B
++pub const RING_CREDITS_OFF: usize = RING_META_OFF + 256; // RS credits: [2][4] u64 = 64 B
+ pub const RING_START_OFF: usize = RING_META_OFF + 512; // u32 (GPU writes seq via cuStreamWriteValue32)
+ pub const RING_DONE_OFF: usize = RING_META_OFF + 516; // u32 (CPU writes seq -> GPU waits via cuStreamWaitValue32)
+ const DATA_BASE_OFF: usize = 8192;
+-const SEND_OFF: [2]usize = .{ DATA_BASE_OFF, DATA_BASE_OFF + BANK_BYTES };
+-const RECV_OFF: [2]usize = .{ DATA_BASE_OFF + 2 * BANK_BYTES, DATA_BASE_OFF + 3 * BANK_BYTES };
+-const LOC_OFF: usize = DATA_BASE_OFF + 4 * BANK_BYTES;
++const RS_TMP_OFF: [2]usize = .{ DATA_BASE_OFF, DATA_BASE_OFF + BANK_BYTES };
++const RS_RECV_OFF: [2]usize = .{ DATA_BASE_OFF + 2 * BANK_BYTES, DATA_BASE_OFF + 3 * BANK_BYTES };
+ 
+ const CU_STREAM_WAIT_VALUE_GEQ: c_uint = 0x0;
++const CU_STREAM_WAIT_VALUE_FLUSH: c_uint = 1 << 30;
+ 
+ const MemOps = struct {
+     lib: std.DynLib,
+@@ -63,14 +66,14 @@ const MemOps = struct {
+ };
+ 
+ const RingJob = struct {
+-    src: DevicePtr = 0,
+-    dst: DevicePtr = 0,
++    src_off: usize = 0,
++    dst_off: usize = 0,
+     bytes: usize = 0,
++    is_f32: bool = false,
+     seq: u32 = 0,
+ };
+ 
+ /// Fast SIMD BF16 vector add: dst[i] = bf16_rne(f32(a[i]) + f32(b[i])).
+-/// Compiles to ARMv9 NEON vshll + fadd + vshrn on Grace Cortex-X925!
+ fn bf16AddSimd(dst: [*]u16, a: [*]const u16, b: [*]const u16, n: usize) void {
+     const V8u16 = @Vector(8, u16);
+     const V4u32 = @Vector(4, u32);
+@@ -105,86 +108,69 @@ fn bf16AddSimd(dst: [*]u16, a: [*]const u16, b: [*]const u16, n: usize) void {
+     }
+ }
+ 
+-fn envRingEnabled() bool {
+-    const p = std.c.getenv("TF_TP_ROCE_RING_AR") orelse return false;
++/// Fast SIMD F32 vector add: dst[i] = a[i] + b[i].
++fn f32AddSimd(dst: [*]f32, a: [*]const f32, b: [*]const f32, n: usize) void {
++    const V4f32 = @Vector(4, f32);
++    var i: usize = 0;
++    while (i + 4 <= n) : (i += 4) {
++        const va: V4f32 = a[i..][0..4].*;
++        const vb: V4f32 = b[i..][0..4].*;
++        dst[i..][0..4].* = va + vb;
++    }
++    while (i < n) : (i += 1) {
++        dst[i] = a[i] + b[i];
++    }
++}
++
++pub fn envRingEnabled() bool {
++    const p = std.c.getenv("TF_TP_ROCE_RING_AR") orelse return false; // default OFF: HostReg + CPU LPDDR5X contention regresses prefill on GB10
+     const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+     if (s.len == 0) return false;
+-    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on");
++    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
+ }
+ 
+ pub const RingState = struct {
+     enabled: bool = false,
+     memops: ?MemOps = null,
+-    cu_ctx: cuda.abi.Context = null,
++    zc_host: ?[*]u8 = null,
++    zc_dev: DevicePtr = 0,
++    zc_len: usize = 0,
+ 
+-    // Producer-consumer job queue (enqueue on caller thread -> execute on proxy thread)
++    // Producer-consumer job queue (enqueue on caller thread -> execute on proxy thread, ZERO CUDA calls on proxy!)
+     jobs: [RING_JOB_CAP]RingJob = @splat(.{}),
+     submit_seq: std.atomic.Value(u32) = .init(0),
+     exec_seq: u32 = 0,
+     slot_seq: [2][NSLOTS]u64 = .{ @splat(0), @splat(0) },
+-
+-    // Pre-created CUDA Copy Engine resources (created in initDevice BEFORE any cuStreamWaitValue32!)
+-    ce_ready: bool = false,
+-    proxy_ctx_bound: bool = false,
+-    s_d2h: cuda.abi.Stream = null,
+-    s_h2d: cuda.abi.Stream = null,
+-    ev_d2h: [NSLOTS]cuda.abi.Event = @splat(null),
+-    ev_h2d: [2][NSLOTS]cuda.abi.Event = .{ @splat(null), @splat(null) },
++    ag_seq: [NSLOTS]u64 = @splat(0),
+ 
+     // Persistent SIMD worker pool (pinned to Cortex-X925 P-cores, naps when idle)
+     pool_ready: bool = false,
+     pool_stop: std.atomic.Value(bool) = .init(false),
+     work_gen: std.atomic.Value(u64) = .init(0),
+     work_done: std.atomic.Value(u64) = .init(0),
+-    w_dst: [*]u16 = undefined,
+-    w_a: [*]const u16 = undefined,
+-    w_b: [*]const u16 = undefined,
+-    w_n: usize = 0,
++    w_dst: [*]u8 = undefined,
++    w_a: [*]const u8 = undefined,
++    w_b: [*]const u8 = undefined,
++    w_bytes: usize = 0,
++    w_f32: bool = false,
+     workers: [NTHR - 1]?std.Thread = @splat(null),
+ 
+-    pub fn initDevice(rs: *RingState, d: *const cuda.Driver, region: []u8, world: u32, slot_bytes: usize, is_verbs: bool, relay: bool, stripes: u32) void {
++    pub fn initDevice(rs: *RingState, region: []u8, zc_host: ?[]u8, zc_dev: DevicePtr, world: u32, slot_bytes: usize, is_verbs: bool, relay: bool, stripes: u32) void {
+         if (!envRingEnabled()) return;
+         if (world != 4 or relay or !is_verbs or stripes != 2 or slot_bytes < (1 << 20)) return;
+-        if (region.len < DATA_BASE_OFF + 5 * BANK_BYTES) return;
+-        var ctx: cuda.abi.Context = null;
+-        if (d.api.cuCtxGetCurrent(&ctx) != cuda.abi.success or ctx == null) return;
++        if (region.len < DATA_BASE_OFF + 4 * BANK_BYTES) return;
++        const zc = zc_host orelse return;
++        if (zc.len < ZC_BYTES or zc_dev == 0) return;
+         const mo = MemOps.open() orelse return;
+-        // Pre-create Copy Engine streams & events now (creating streams lazily while cuStreamWaitValue32 is active can deadlock CUDA 13.3!)
+-        if (d.api.cuStreamCreate(&rs.s_d2h, 1) != cuda.abi.success or
+-            d.api.cuStreamCreate(&rs.s_h2d, 1) != cuda.abi.success)
+-        {
+-            if (rs.s_d2h != null) _ = d.api.cuStreamDestroy_v2(rs.s_d2h);
+-            if (rs.s_h2d != null) _ = d.api.cuStreamDestroy_v2(rs.s_h2d);
+-            rs.s_d2h = null;
+-            rs.s_h2d = null;
+-            var m = mo;
+-            m.close();
+-            return;
+-        }
+-        var ev_ok = true;
+-        for (0..NSLOTS) |s| {
+-            if (d.api.cuEventCreate(&rs.ev_d2h[s], 2) != cuda.abi.success or
+-                d.api.cuEventCreate(&rs.ev_h2d[0][s], 2) != cuda.abi.success or
+-                d.api.cuEventCreate(&rs.ev_h2d[1][s], 2) != cuda.abi.success)
+-            {
+-                ev_ok = false;
+-                break;
+-            }
+-        }
+-        if (!ev_ok) {
+-            rs.ce_ready = true;
+-            rs.memops = mo;
+-            rs.deinit(d);
+-            return;
+-        }
+-        rs.ce_ready = true;
+         @memset(region[RING_META_OFF..DATA_BASE_OFF], 0);
+         rs.memops = mo;
+-        rs.cu_ctx = ctx;
++        rs.zc_host = zc.ptr;
++        rs.zc_dev = zc_dev;
++        rs.zc_len = zc.len;
+         rs.enabled = true;
+     }
+ 
+-    pub fn deinit(rs: *RingState, d: ?*const cuda.Driver) void {
++    pub fn deinit(rs: *RingState) void {
+         if (rs.pool_ready) {
+             rs.pool_stop.store(true, .release);
+             _ = rs.work_gen.fetchAdd(1, .release);
+@@ -196,47 +182,47 @@ pub const RingState = struct {
+             }
+             rs.pool_ready = false;
+         }
+-        if (rs.ce_ready) {
+-            if (d) |drv| {
+-                if (rs.s_d2h != null) _ = drv.api.cuStreamDestroy_v2(rs.s_d2h);
+-                if (rs.s_h2d != null) _ = drv.api.cuStreamDestroy_v2(rs.s_h2d);
+-                for (0..NSLOTS) |s| {
+-                    if (rs.ev_d2h[s] != null) _ = drv.api.cuEventDestroy_v2(rs.ev_d2h[s]);
+-                    if (rs.ev_h2d[0][s] != null) _ = drv.api.cuEventDestroy_v2(rs.ev_h2d[0][s]);
+-                    if (rs.ev_h2d[1][s] != null) _ = drv.api.cuEventDestroy_v2(rs.ev_h2d[1][s]);
+-                }
+-            }
+-            rs.ce_ready = false;
+-        }
+         if (rs.memops) |*mo| {
+             mo.close();
+             rs.memops = null;
+         }
++        rs.zc_host = null;
++        rs.zc_dev = 0;
++        rs.zc_len = 0;
+         rs.enabled = false;
+     }
+ 
+-    pub fn canHandle(rs: *const RingState, bytes: usize) bool {
+-        if (!rs.enabled) return false;
+-        // Handle ALL BF16 prefill ARs >= 4 MiB whose quarter size is 16-byte aligned (covers every rows >= 256, including odd tails!)
+-        return bytes >= 4 * 1024 * 1024 and (bytes % 64 == 0);
++    pub fn canHandle(rs: *const RingState, src: DevicePtr, dst: DevicePtr, bytes: usize) bool {
++        if (!rs.enabled or rs.zc_dev == 0) return false;
++        if (bytes <= (1 << 20) or (bytes % 64 != 0)) return false;
++        if (src < rs.zc_dev or dst < rs.zc_dev) return false;
++        const s_off = src - rs.zc_dev;
++        const d_off = dst - rs.zc_dev;
++        if (s_off + bytes > rs.zc_len or d_off + bytes > rs.zc_len) return false;
++        // Require non-overlapping src and dst (m.b.partial [0..128M) vs m.b.recv [128M..256M) is always disjoint!)
++        return (s_off + bytes <= d_off) or (d_off + bytes <= s_off);
+     }
+ 
+-    /// Enqueue async zero-SM Ring AllReduce on `stream` (returns immediately; proxy thread executes once stream reaches write32).
+-    pub fn enqueue(rs: *RingState, d: *const cuda.Driver, region: []u8, dev_region: DevicePtr, abort_word: *std.atomic.Value(u32), proxy_failed_word: *std.atomic.Value(u32), src: DevicePtr, dst: DevicePtr, bytes: usize, stream: collective.Stream) Error!void {
++    /// Enqueue async zero-SM, zero-copy Ring AllReduce on `stream`.
++    pub fn enqueue(rs: *RingState, d: *const cuda.Driver, region: []u8, dev_region: DevicePtr, abort_word: *std.atomic.Value(u32), proxy_failed_word: *std.atomic.Value(u32), src: DevicePtr, dst: DevicePtr, bytes: usize, is_f32: bool, stream: collective.Stream) Error!void {
+         const mo = rs.memops orelse return error.Unsupported;
+         const seq = rs.submit_seq.load(.monotonic) +% 1;
+         const slot = seq % RING_JOB_CAP;
+-        // Backpressure if queue has >= RING_JOB_CAP - 1 jobs in flight
+         while (seq -% doneWordPtr(region).load(.acquire) >= RING_JOB_CAP) {
+             if (abort_word.load(.acquire) != 0) return error.Aborted;
+             if (proxy_failed_word.load(.acquire) != 0) return error.BackendFailed;
+             sock.sleepNs(10 * std.time.ns_per_us);
+         }
+-        rs.jobs[slot] = .{ .src = src, .dst = dst, .bytes = bytes, .seq = seq };
++        rs.jobs[slot] = .{
++            .src_off = @intCast(src - rs.zc_dev),
++            .dst_off = @intCast(dst - rs.zc_dev),
++            .bytes = bytes,
++            .is_f32 = is_f32,
++            .seq = seq,
++        };
+         rs.submit_seq.store(seq, .release);
+         d.check(mo.write32(stream, dev_region + RING_START_OFF, seq, 0), "cuStreamWriteValue32 ring") catch return error.BackendFailed;
+-        d.check(mo.wait32(stream, dev_region + RING_DONE_OFF, seq, CU_STREAM_WAIT_VALUE_GEQ), "cuStreamWaitValue32 ring") catch return error.BackendFailed;
+-        // Flush CUDA's userspace command buffer immediately so the GPU executes write32 before caller can ever hit RING_JOB_CAP backpressure!
++        d.check(mo.wait32(stream, dev_region + RING_DONE_OFF, seq, CU_STREAM_WAIT_VALUE_GEQ | CU_STREAM_WAIT_VALUE_FLUSH), "cuStreamWaitValue32 ring") catch return error.BackendFailed;
+         _ = d.api.cuStreamQuery(stream);
+     }
+ 
+@@ -254,8 +240,29 @@ pub const RingState = struct {
+         std.os.linux.sched_setaffinity(0, &set) catch {};
+     }
+ 
++    fn runSlice(dst: [*]u8, a: [*]const u8, b: [*]const u8, bytes: usize, is_f32: bool, tid: usize) void {
++        if (is_f32) {
++            const n = bytes / 4;
++            const per = (n / NTHR) & ~@as(usize, 3);
++            const st = tid * per;
++            const en = if (tid == NTHR - 1) n else (st + per);
++            const df: [*]f32 = @ptrCast(@alignCast(dst));
++            const af: [*]const f32 = @ptrCast(@alignCast(a));
++            const bf: [*]const f32 = @ptrCast(@alignCast(b));
++            f32AddSimd(df + st, af + st, bf + st, en - st);
++        } else {
++            const n = bytes / 2;
++            const per = (n / NTHR) & ~@as(usize, 7);
++            const st = tid * per;
++            const en = if (tid == NTHR - 1) n else (st + per);
++            const du: [*]u16 = @ptrCast(@alignCast(dst));
++            const au: [*]const u16 = @ptrCast(@alignCast(a));
++            const bu: [*]const u16 = @ptrCast(@alignCast(b));
++            bf16AddSimd(du + st, au + st, bu + st, en - st);
++        }
++    }
++
+     fn workerMain(rs: *RingState, tid: usize) void {
+-        // Explicitly pin to a dedicated free Cortex-X925 P-core (avoiding inheritance of proxy's CPU 19!)
+         pinWorker(WORKER_CPUS[tid - 1]);
+         var seen: u64 = 0;
+         var idle: u32 = 0;
+@@ -273,20 +280,12 @@ pub const RingState = struct {
+             idle = 0;
+             seen = g;
+             if (rs.pool_stop.load(.monotonic)) break;
+-            const n = rs.w_n;
+-            const per = (n / NTHR) & ~@as(usize, 7);
+-            const st = tid * per;
+-            const en = if (tid == NTHR - 1) n else (st + per);
+-            bf16AddSimd(rs.w_dst + st, rs.w_a + st, rs.w_b + st, en - st);
++            runSlice(rs.w_dst, rs.w_a, rs.w_b, rs.w_bytes, rs.w_f32, tid);
+             _ = rs.work_done.fetchAdd(1, .release);
+         }
+     }
+ 
+-    fn ensureProxyResources(rs: *RingState, d: *const cuda.Driver) !void {
+-        if (!rs.proxy_ctx_bound) {
+-            if (d.api.cuCtxSetCurrent(rs.cu_ctx) != cuda.abi.success) return error.CudaContextFailed;
+-            rs.proxy_ctx_bound = true;
+-        }
++    fn ensurePool(rs: *RingState) !void {
+         if (!rs.pool_ready) {
+             rs.pool_stop.store(false, .release);
+             for (1..NTHR) |tid| {
+@@ -296,37 +295,35 @@ pub const RingState = struct {
+         }
+     }
+ 
+-    fn parallelAdd(rs: *RingState, dst: [*]u8, a: [*]const u8, b: [*]const u8, bytes: usize) void {
+-        const n = bytes / 2;
+-        rs.w_dst = @ptrCast(@alignCast(dst));
+-        rs.w_a = @ptrCast(@alignCast(a));
+-        rs.w_b = @ptrCast(@alignCast(b));
+-        rs.w_n = n;
++    fn parallelAdd(rs: *RingState, dst: [*]u8, a: [*]const u8, b: [*]const u8, bytes: usize, is_f32: bool) void {
++        rs.w_dst = dst;
++        rs.w_a = a;
++        rs.w_b = b;
++        rs.w_bytes = bytes;
++        rs.w_f32 = is_f32;
+         rs.work_done.store(0, .monotonic);
+         _ = rs.work_gen.fetchAdd(1, .release);
+-        const per = (n / NTHR) & ~@as(usize, 7);
+-        bf16AddSimd(rs.w_dst, rs.w_a, rs.w_b, per);
++        runSlice(dst, a, b, bytes, is_f32, 0);
+         while (rs.work_done.load(.acquire) < NTHR - 1) std.atomic.spinLoopHint();
+     }
+ 
+-    /// Called by `roce_multi.proxyLoop` when `startWord >= exec_seq + 1`.
+-    pub fn pollAndRun(rs: *RingState, d: *const cuda.Driver, v: *rv.VerbsWire, region: []u8, abort_word: *std.atomic.Value(u32)) !bool {
++    /// Pure userspace execution on proxy thread (ZERO CUDA calls!).
++    pub fn pollAndRun(rs: *RingState, v: *rv.VerbsWire, region: []u8, abort_word: *std.atomic.Value(u32)) !bool {
+         if (!rs.enabled) return false;
+         const want = rs.exec_seq +% 1;
+         if (startWord(region).load(.acquire) < want) return false;
+-        // Wait until job descriptor is published (guaranteed before write32, defensive acquire)
+         while (rs.submit_seq.load(.acquire) < want) std.atomic.spinLoopHint();
+         const job = rs.jobs[want % RING_JOB_CAP];
+-        // Drain any prior all-to-all inflight WRs so 10 MiB buffer and CQs are 100% idle!
++        // Drain any prior all-to-all inflight WRs so CQs & control region are 100% idle
+         while (v.hasInflight()) try v.reap();
+-        try rs.ensureProxyResources(d);
+-        try rs.execRing(d, v, region, job, abort_word);
++        try rs.ensurePool();
++        try rs.execRing(v, region, job, abort_word);
+         rs.exec_seq = want;
+         doneWordPtr(region).store(want, .release);
+         return true;
+     }
+ 
+-    fn execRing(rs: *RingState, d: *const cuda.Driver, v: *rv.VerbsWire, region: []u8, job: RingJob, abort_word: *std.atomic.Value(u32)) !void {
++    fn execRing(rs: *RingState, v: *rv.VerbsWire, region: []u8, job: RingJob, abort_word: *std.atomic.Value(u32)) !void {
+         const world: usize = 4;
+         const me: usize = v.me;
+         const next_r: usize = (me + 1) % world;
+@@ -335,12 +332,15 @@ pub const RingState = struct {
+         const chunk: usize = if (q_bytes < 2 * 1024 * 1024) (256 * 1024) else MAX_CHUNK;
+         const n_chunks: usize = (q_bytes + chunk - 1) / chunk;
+ 
+-        const base_ptr = region.ptr;
+-        const flags: [*]std.atomic.Value(u64) = @ptrCast(@alignCast(base_ptr + RING_FLAGS_OFF));
+-        const credits: [*]std.atomic.Value(u64) = @ptrCast(@alignCast(base_ptr + RING_CREDITS_OFF));
++        const ctrl_ptr = region.ptr;
++        const zc_ptr = rs.zc_host orelse return error.Unsupported;
++        const rs_flags: [*]std.atomic.Value(u64) = @ptrCast(@alignCast(ctrl_ptr + RING_FLAGS_OFF));
++        const ag_flags: [*]std.atomic.Value(u64) = @ptrCast(@alignCast(ctrl_ptr + RING_AG_FLAGS_OFF));
++        const credits: [*]std.atomic.Value(u64) = @ptrCast(@alignCast(ctrl_ptr + RING_CREDITS_OFF));
+ 
+         var sig_pending: [2]u32 = .{ 0, 0 };
+-        var hca_posts: [2]u64 = .{ 0, 0 };
++        var posts_next: [2]u64 = .{ 0, 0 };
++        var posts_prev: u64 = 0;
+ 
+         const pollCq = struct {
+             fn drain(vw: *rv.VerbsWire, hi: usize, pend: *u32, wait_all: bool) !void {
+@@ -363,16 +363,31 @@ pub const RingState = struct {
+         }.drain;
+ 
+         const postDual = struct {
+-            fn send(vw: *rv.VerbsWire, reg_ptr: [*]u8, next: usize, local_off: usize, dst_bank: usize, dst_slot: usize, len: usize, sq: u64, posts: *[2]u64, pend: *[2]u32, force_sig: bool) !void {
++            fn send(
++                vw: *rv.VerbsWire,
++                local_addr: u64,
++                local_is_zc: bool,
++                remote_off: usize,
++                remote_is_zc: bool,
++                flag_base_off: usize,
++                next: usize,
++                len: usize,
++                sq: u64,
++                posts: *[2]u64,
++                pend: *[2]u32,
++                force_sig: bool,
++            ) !void {
+                 const half: u32 = @intCast(len / 2);
+                 var fv: u64 = sq;
+-                const fidx = (dst_bank * NSLOTS + dst_slot) * 2;
+                 for (0..2) |i| {
+                     const hi = vw.via[next][i];
+                     const h = &vw.hcas[hi];
+-                    if (pend[hi] >= 8) try pollCq(vw, hi, &pend[hi], false);
++                    if (pend[hi] >= 4) try pollCq(vw, hi, &pend[hi], true);
+                     posts[hi] += 1;
+-                    const do_sig = force_sig or ((posts[hi] & 7) == 0);
++                    const do_sig = force_sig or ((posts[hi] & 15) == 0);
++                    const lk = if (local_is_zc) h.zc_mr.?.lkey else h.mr.lkey;
++                    const rk = if (remote_is_zc) vw.peer_zc_rkey[next][i] else vw.peer_rkey[next][i];
++                    const rbase = if (remote_is_zc) vw.peer_zc_region[next] else vw.peer_region[next];
+                     var sge_f: abi.Sge = .{ .addr = @intFromPtr(&fv), .length = 8, .lkey = 0 };
+                     var wr_f: abi.SendWr = .{
+                         .wr_id = 0x8000_0000_0000_0000 | sq,
+@@ -380,13 +395,13 @@ pub const RingState = struct {
+                         .num_sge = 1,
+                         .opcode = abi.wr_rdma_write,
+                         .send_flags = abi.send_inline | (if (do_sig) @as(c_uint, abi.send_signaled) else 0),
+-                        .remote_addr = vw.peer_region[next] + RING_FLAGS_OFF + (fidx + i) * 8,
++                        .remote_addr = vw.peer_region[next] + flag_base_off + i * 8,
+                         .rkey = vw.peer_rkey[next][i],
+                     };
+                     var sge_d: abi.Sge = .{
+-                        .addr = @intFromPtr(reg_ptr) + local_off + i * half,
++                        .addr = local_addr + i * half,
+                         .length = half,
+-                        .lkey = h.mr.lkey,
++                        .lkey = lk,
+                     };
+                     var wr_d: abi.SendWr = .{
+                         .wr_id = 0x8000_0000_0000_0000 | sq,
+@@ -395,8 +410,8 @@ pub const RingState = struct {
+                         .num_sge = 1,
+                         .opcode = abi.wr_rdma_write,
+                         .send_flags = 0,
+-                        .remote_addr = vw.peer_region[next] + RECV_OFF[dst_bank] + dst_slot * MAX_CHUNK + i * half,
+-                        .rkey = vw.peer_rkey[next][i],
++                        .remote_addr = rbase + remote_off + i * half,
++                        .rkey = rk,
+                     };
+                     var bad: ?*abi.SendWr = null;
+                     if (h.ctx.ops.post_send(h.qp[next].?, &wr_d, &bad) != 0) return error.PostFailed;
+@@ -406,13 +421,13 @@ pub const RingState = struct {
+         }.send;
+ 
+         const postCredit = struct {
+-            fn send(vw: *rv.VerbsWire, prev: usize, bank: usize, sl: usize, sq: u64, posts: *[2]u64, pend: *[2]u32, force_sig: bool) !void {
++            fn send(vw: *rv.VerbsWire, prev: usize, bank: usize, sl: usize, sq: u64, p_prev: *u64, pend: *[2]u32, force_sig: bool) !void {
+                 var val: u64 = sq;
+                 const hi = vw.via[prev][0];
+                 const h = &vw.hcas[hi];
+-                if (pend[hi] >= 8) try pollCq(vw, hi, &pend[hi], false);
+-                posts[hi] += 1;
+-                const do_sig = force_sig or ((posts[hi] & 7) == 0);
++                if (pend[hi] >= 4) try pollCq(vw, hi, &pend[hi], true);
++                p_prev.* += 1;
++                const do_sig = force_sig or ((p_prev.* & 15) == 0);
+                 var sge: abi.Sge = .{ .addr = @intFromPtr(&val), .length = 8, .lkey = 0 };
+                 var wr: abi.SendWr = .{
+                     .wr_id = 0x9000_0000_0000_0000 | sq,
+@@ -434,6 +449,8 @@ pub const RingState = struct {
+             const cnt = @min(NSLOTS, n_chunks - base);
+             const is_last_tile = (base + NSLOTS >= n_chunks);
+             var b: usize = 0;
++
++            // Hop 0: RDMA-write directly from zc_ptr[src_off + me*q_bytes + c_off] -> next.rs_recv[0][s] (0 D2H!)
+             for (0..cnt) |s| {
+                 rs.slot_seq[b][s] += 1;
+                 const sq0 = rs.slot_seq[b][s];
+@@ -443,110 +460,77 @@ pub const RingState = struct {
+                         std.atomic.spinLoopHint();
+                     }
+                 }
+-            }
+-            // Hop 0: D2H quarter `me` -> send_b[0]
+-            for (0..cnt) |s| {
+                 const c_off = (base + s) * chunk;
+                 const c_len = @min(chunk, q_bytes - c_off);
+-                const src_addr = job.src + me * q_bytes + c_off;
+-                if (d.api.cuMemcpyDtoHAsync_v2(base_ptr + SEND_OFF[b] + s * MAX_CHUNK, src_addr, c_len, rs.s_d2h) != cuda.abi.success) return error.CudaCopyFailed;
+-                if (d.api.cuEventRecord(rs.ev_d2h[s], rs.s_d2h) != cuda.abi.success) return error.CudaEventFailed;
+-            }
+-            for (0..cnt) |s| {
+-                const c_off = (base + s) * chunk;
+-                const c_len = @min(chunk, q_bytes - c_off);
+-                if (d.api.cuEventSynchronize(rs.ev_d2h[s]) != cuda.abi.success) return error.CudaEventFailed;
+-                try postDual(v, base_ptr, next_r, SEND_OFF[b] + s * MAX_CHUNK, b, s, c_len, rs.slot_seq[b][s], &hca_posts, &sig_pending, false);
++                const laddr = @intFromPtr(zc_ptr) + job.src_off + me * q_bytes + c_off;
++                try postDual(v, laddr, true, RS_RECV_OFF[b] + s * MAX_CHUNK, false, RING_FLAGS_OFF + (b * NSLOTS + s) * 16, next_r, c_len, sq0, &posts_next, &sig_pending, false);
+             }
++
+             // 3 Reduce-Scatter hops
+             for (0..world - 1) |hop| {
+                 const nb = b ^ 1;
+                 const qr = (me + world - hop - 1) % world;
+-                // Pre-issue D2H of local quarter `qr` while RDMA arrives
+-                for (0..cnt) |s| {
+-                    const c_off = (base + s) * chunk;
+-                    const c_len = @min(chunk, q_bytes - c_off);
+-                    const src_addr = job.src + qr * q_bytes + c_off;
+-                    if (d.api.cuMemcpyDtoHAsync_v2(base_ptr + LOC_OFF + s * MAX_CHUNK, src_addr, c_len, rs.s_d2h) != cuda.abi.success) return error.CudaCopyFailed;
+-                    if (d.api.cuEventRecord(rs.ev_d2h[s], rs.s_d2h) != cuda.abi.success) return error.CudaEventFailed;
+-                }
++                const last_rs = (hop == world - 2);
+                 for (0..cnt) |s| {
+                     const c_off = (base + s) * chunk;
+                     const c_len = @min(chunk, q_bytes - c_off);
+                     const cur_sq = rs.slot_seq[b][s];
+-                    rs.slot_seq[nb][s] += 1;
+-                    const nxt_sq = rs.slot_seq[nb][s];
+                     const fidx = (b * NSLOTS + s) * 2;
+-                    while (flags[fidx].load(.acquire) < cur_sq or flags[fidx + 1].load(.acquire) < cur_sq) {
++                    while (rs_flags[fidx].load(.acquire) < cur_sq or rs_flags[fidx + 1].load(.acquire) < cur_sq) {
+                         if (abort_word.load(.monotonic) != 0) return error.Aborted;
+                         std.atomic.spinLoopHint();
+                     }
+-                    if (d.api.cuEventSynchronize(rs.ev_d2h[s]) != cuda.abi.success) return error.CudaEventFailed;
+-                    if (nxt_sq > 1) {
+-                        while (credits[nb * NSLOTS + s].load(.acquire) < nxt_sq - 1) {
+-                            if (abort_word.load(.monotonic) != 0) return error.Aborted;
+-                            std.atomic.spinLoopHint();
++                    const loc = zc_ptr + job.src_off + qr * q_bytes + c_off;
++                    const rcv = ctrl_ptr + RS_RECV_OFF[b] + s * MAX_CHUNK;
++                    if (last_rs) {
++                        // Write reduced quarter DIRECTLY into final zc_ptr[dst_off + qr*q_bytes + c_off] (0 H2D!), then RDMA-write directly to peer.zc!
++                        const doff = job.dst_off + qr * q_bytes + c_off;
++                        const dst = zc_ptr + doff;
++                        rs.parallelAdd(dst, loc, rcv, c_len, job.is_f32);
++                        const force_c = is_last_tile and (s == cnt - 1);
++                        try postCredit(v, prev_r, b, s, cur_sq, &posts_prev, &sig_pending, force_c);
++                        rs.ag_seq[s] += 1;
++                        try postDual(v, @intFromPtr(dst), true, doff, true, RING_AG_FLAGS_OFF + s * 16, next_r, c_len, rs.ag_seq[s], &posts_next, &sig_pending, false);
++                    } else {
++                        rs.slot_seq[nb][s] += 1;
++                        const nxt_sq = rs.slot_seq[nb][s];
++                        if (nxt_sq > 1) {
++                            while (credits[nb * NSLOTS + s].load(.acquire) < nxt_sq - 1) {
++                                if (abort_word.load(.monotonic) != 0) return error.Aborted;
++                                std.atomic.spinLoopHint();
++                            }
+                         }
++                        const tmp = ctrl_ptr + RS_TMP_OFF[nb] + s * MAX_CHUNK;
++                        rs.parallelAdd(tmp, loc, rcv, c_len, job.is_f32);
++                        try postCredit(v, prev_r, b, s, cur_sq, &posts_prev, &sig_pending, false);
++                        try postDual(v, @intFromPtr(tmp), false, RS_RECV_OFF[nb] + s * MAX_CHUNK, false, RING_FLAGS_OFF + (nb * NSLOTS + s) * 16, next_r, c_len, nxt_sq, &posts_next, &sig_pending, false);
+                     }
+-                    if (d.api.cuEventSynchronize(rs.ev_h2d[nb][s]) != cuda.abi.success) return error.CudaEventFailed;
+-                    rs.parallelAdd(base_ptr + SEND_OFF[nb] + s * MAX_CHUNK, base_ptr + LOC_OFF + s * MAX_CHUNK, base_ptr + RECV_OFF[b] + s * MAX_CHUNK, c_len);
+-                    try postCredit(v, prev_r, b, s, cur_sq, &hca_posts, &sig_pending, false);
+-                    if (hop == world - 2) {
+-                        const dst_addr = job.dst + qr * q_bytes + c_off;
+-                        if (d.api.cuMemcpyHtoDAsync_v2(dst_addr, base_ptr + SEND_OFF[nb] + s * MAX_CHUNK, c_len, rs.s_h2d) != cuda.abi.success) return error.CudaCopyFailed;
+-                        if (d.api.cuEventRecord(rs.ev_h2d[nb][s], rs.s_h2d) != cuda.abi.success) return error.CudaEventFailed;
+-                    }
+-                    try postDual(v, base_ptr, next_r, SEND_OFF[nb] + s * MAX_CHUNK, nb, s, c_len, nxt_sq, &hca_posts, &sig_pending, false);
+                 }
+                 b = nb;
+             }
+-            // 3 AllGather hops (zero-copy forward out of recv_b[b]!)
+-            for (0..world - 1) |hop| {
+-                const nb = b ^ 1;
+-                const qr = (me + world - hop) % world;
++
++            // 3 AllGather hops: ZERO CPU touches, ZERO copies, ZERO credits! Pure NIC-to-zc_buf direct forwarding!
++            for (1..world) |hop| {
++                const qr = (me + world - (hop - 1)) % world;
++                const fwd = (hop < world - 1);
+                 for (0..cnt) |s| {
+                     const c_off = (base + s) * chunk;
+                     const c_len = @min(chunk, q_bytes - c_off);
+-                    const cur_sq = rs.slot_seq[b][s];
+-                    var nxt_sq: u64 = 0;
+-                    if (hop < world - 2) {
+-                        rs.slot_seq[nb][s] += 1;
+-                        nxt_sq = rs.slot_seq[nb][s];
+-                    }
+-                    const fidx = (b * NSLOTS + s) * 2;
+-                    while (flags[fidx].load(.acquire) < cur_sq or flags[fidx + 1].load(.acquire) < cur_sq) {
++                    const cur_sq = rs.ag_seq[s];
++                    while (ag_flags[s * 2].load(.acquire) < cur_sq or ag_flags[s * 2 + 1].load(.acquire) < cur_sq) {
+                         if (abort_word.load(.monotonic) != 0) return error.Aborted;
+                         std.atomic.spinLoopHint();
+                     }
+-                    const dst_addr = job.dst + qr * q_bytes + c_off;
+-                    if (d.api.cuMemcpyHtoDAsync_v2(dst_addr, base_ptr + RECV_OFF[b] + s * MAX_CHUNK, c_len, rs.s_h2d) != cuda.abi.success) return error.CudaCopyFailed;
+-                    if (d.api.cuEventRecord(rs.ev_h2d[b][s], rs.s_h2d) != cuda.abi.success) return error.CudaEventFailed;
+-                    if (hop < world - 2) {
+-                        if (nxt_sq > 1) {
+-                            while (credits[nb * NSLOTS + s].load(.acquire) < nxt_sq - 1) {
+-                                if (abort_word.load(.monotonic) != 0) return error.Aborted;
+-                                std.atomic.spinLoopHint();
+-                            }
+-                        }
+-                        // Signal on the last slot of every AG forward hop so local send CQ proves NIC finished DMA-reading recv_b[b] before postCredit releases it!
+-                        const force_s = (s == cnt - 1);
+-                        try postDual(v, base_ptr, next_r, RECV_OFF[b] + s * MAX_CHUNK, nb, s, c_len, nxt_sq, &hca_posts, &sig_pending, force_s);
++                    if (fwd) {
++                        rs.ag_seq[s] += 1;
++                        const doff = job.dst_off + qr * q_bytes + c_off;
++                        const force_s = is_last_tile and (hop == world - 2) and (s == cnt - 1);
++                        try postDual(v, @intFromPtr(zc_ptr) + doff, true, doff, true, RING_AG_FLAGS_OFF + s * 16, next_r, c_len, rs.ag_seq[s], &posts_next, &sig_pending, force_s);
+                     }
+                 }
+-                // On AG forward hops, drain local send completions before releasing recv_b[b] via postCredit (100% race-free, hardware-ACKed, deadlock-free!)
+-                if (hop < world - 2) {
+-                    for (0..2) |hi| try pollCq(v, hi, &sig_pending[hi], true);
+-                }
+-                for (0..cnt) |s| {
+-                    if (d.api.cuEventSynchronize(rs.ev_h2d[b][s]) != cuda.abi.success) return error.CudaEventFailed;
+-                    const force_c = is_last_tile and (hop == world - 2) and (s == cnt - 1);
+-                    try postCredit(v, prev_r, b, s, rs.slot_seq[b][s], &hca_posts, &sig_pending, force_c);
+-                }
+-                b = nb;
+             }
+         }
+-        if (d.api.cuStreamSynchronize(rs.s_h2d) != cuda.abi.success) return error.CudaStreamFailed;
+-        // Drain all ring CQ completions so VerbsWire CQs are 100% clean before returning to proxyLoop!
++        // Drain all ring CQ completions so VerbsWire CQs are 100% clean before returning to proxyLoop
+         for (0..2) |hi| try pollCq(v, hi, &sig_pending[hi], true);
+     }
+ };
+diff --git a/zig/src/fabric/tp/roce_multi_verbs.zig b/zig/src/fabric/tp/roce_multi_verbs.zig
+index a995298b..cd29690b 100644
+--- a/zig/src/fabric/tp/roce_multi_verbs.zig
++++ b/zig/src/fabric/tp/roce_multi_verbs.zig
+@@ -23,7 +23,7 @@ const send_depth = 256;
+ /// Signalled requests held per HCA across every peer's queue pair (a quarter of each peer's depth).
+ const ring_len = send_depth / 4;
+ const link_ethernet = 2;
+-const record_magic: u32 = 0x5446_5244 + 4; // "TFRD", bumped for each change of this record's layout
++const record_magic: u32 = 0x5446_5244 + 5; // "TFRD", bumped for each change of this record's layout
+ 
+ pub const Error = error{ NoHca, VerbsFailed, PostFailed, Completion, BadRecord } || guard.Error;
+ 
+@@ -63,12 +63,17 @@ pub const Record = extern struct {
+     /// qpn[h][p]: HCA h's queue pair to rank p (0 at this rank's own index).
+     qpn: [max_hcas][max_peers]u32 = @splat(@splat(0)),
+     gid: [max_hcas][16]u8 = @splat(@splat(0)),
++    /// Optional 256 MiB Zero-Copy Unified-Memory Ring AR region (partial + recv).
++    zc_region: u64 = 0,
++    zc_len: u64 = 0,
++    zc_rkey: [max_hcas]u32 = @splat(0),
+ };
+ 
+ const Hca = struct {
+     ctx: *abi.Context,
+     pd: *abi.Pd,
+     mr: *abi.Mr,
++    zc_mr: ?*abi.Mr = null,
+     cq: *abi.Cq,
+     /// qp[p]: the queue pair to rank p (null at this rank and past the world).
+     qp: [max_peers]?*abi.Qp = @splat(null),
+@@ -185,6 +190,10 @@ pub const VerbsWire = struct {
+     peer_region: [max_peers]u64 = @splat(0),
+     /// peer_rkey[p][s]: the rkey of rank p's HCA that stripe s lands on.
+     peer_rkey: [max_peers][max_hcas]u32 = @splat(@splat(0)),
++    /// Optional 256 MiB Zero-Copy Ring AR region & peer keys.
++    zc_region: []u8 = &.{},
++    peer_zc_region: [max_peers]u64 = @splat(0),
++    peer_zc_rkey: [max_peers][max_hcas]u32 = @splat(@splat(0)),
+     /// via[p][s]: our HCA that carries stripe s to rank p (`connect` pairs them; on a switch, HCA s).
+     via: [max_peers][max_hcas]u8 = @splat(.{ 0, 1 }),
+     /// Stripes a post makes to each peer, every peer the same (0 before `connect`): the kernel's `n_hca`.
+@@ -273,11 +282,29 @@ pub const VerbsWire = struct {
+         };
+     }
+ 
++    pub fn attachZeroCopy(w: *VerbsWire, zc: []u8) !void {
++        const api = w.v.api;
++        for (w.hcas[0..w.n_hca], 0..) |*h, idx| {
++            h.zc_mr = api.ibv_reg_mr(h.pd, zc.ptr, zc.len, abi.access_local_write | abi.access_remote_write) orelse {
++                for (w.hcas[0..idx]) |*prev| {
++                    if (prev.zc_mr) |m| _ = api.ibv_dereg_mr(m);
++                    prev.zc_mr = null;
++                }
++                return error.VerbsFailed;
++            };
++        }
++        w.zc_region = zc;
++    }
++
+     pub fn close(w: *VerbsWire) void {
+         const api = w.v.api;
+         for (w.hcas[0..w.n_hca]) |*h| {
+             w.destroyQps(h);
+             _ = api.ibv_destroy_cq(h.cq);
++            if (h.zc_mr) |zm| {
++                _ = api.ibv_dereg_mr(zm);
++                h.zc_mr = null;
++            }
+             _ = api.ibv_dereg_mr(h.mr);
+             _ = api.ibv_dealloc_pd(h.pd);
+             _ = api.ibv_close_device(h.ctx);
+@@ -395,8 +422,13 @@ pub const VerbsWire = struct {
+ 
+     pub fn record(w: *const VerbsWire) Record {
+         var r: Record = .{ .magic = if (w.relay) @import("roce_relay_topology.zig").magic else record_magic, .world = w.layout.world, .rank = w.me, .n_hca = w.n_hca, .region = @intFromPtr(w.region.ptr), .slot_bytes = w.layout.slot, .region_len = w.region.len };
++        if (w.zc_region.len > 0) {
++            r.zc_region = @intFromPtr(w.zc_region.ptr);
++            r.zc_len = w.zc_region.len;
++        }
+         for (w.hcas[0..w.n_hca], 0..) |h, i| {
+             r.rkey[i] = h.mr.rkey;
++            r.zc_rkey[i] = if (h.zc_mr) |zm| zm.rkey else 0;
+             r.lid[i] = h.lid;
+             r.mtu[i] = h.mtu;
+             for (h.qp, 0..) |q, p| r.qpn[i][p] = if (q) |qp| qp.qp_num else 0;
+@@ -454,11 +486,13 @@ pub const VerbsWire = struct {
+             if (p == w.me) continue;
+             const pairs = plan.pairs[p];
+             w.peer_region[p] = peer.region;
++            w.peer_zc_region[p] = peer.zc_region;
+             for (pairs.mine[0..pairs.n], pairs.theirs[0..pairs.n], 0..) |i, j, s| {
+                 const h = &w.hcas[i];
+                 const qp = h.qp[p] orelse return error.BadRecord;
+                 w.via[p][s] = @intCast(i);
+                 w.peer_rkey[p][s] = peer.rkey[j];
++                w.peer_zc_rkey[p][s] = peer.zc_rkey[j];
+                 var rtr: abi.QpAttr = .{ .qp_state = abi.qps_rtr, .path_mtu = @intCast(@min(peer.mtu[j], h.mtu)), .dest_qp_num = peer.qpn[j][w.me], .rq_psn = 0, .max_dest_rd_atomic = 1, .min_rnr_timer = 12 };
+                 rtr.ah_attr = .{ .grh = .{ .dgid = .{ .raw = peer.gid[j] }, .sgid_index = h.gid_index, .hop_limit = 64, .traffic_class = w.traffic_class }, .dlid = @intCast(peer.lid[j]), .is_global = 1, .port_num = 1 };
+                 if (api.ibv_modify_qp(qp, &rtr, m.state | m.av | m.path_mtu | m.dest_qpn | m.rq_psn | m.max_dest_rd_atomic | m.min_rnr_timer) != 0) return error.VerbsFailed;
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 18b65a7f..7ee3265d 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -65,13 +65,20 @@ fn attnBucketOf(max_end: usize) usize {
+     return 3;
+ }
+ 
+-fn attnNchOf(bucket: usize) usize {
+-    return switch (bucket) {
++fn attnNchOf(bucket: usize, S: usize, max_s: usize) usize {
++    const raw: usize = switch (bucket) {
+         0 => 1,
+         1 => 8,
+-        2 => 16,
+-        else => MAX_ATTN_NCH,
++        2 => if (S <= 2) 16 else 8,
++        else => switch (S) {
++            0, 1 => 48,
++            2 => 24,
++            3 => 16,
++            else => 12,
++        },
+     };
++    const cap = (MAX_ATTN_NCH * @max(@as(usize, 1), max_s)) / @max(@as(usize, 1), S);
++    return @min(raw, @max(@as(usize, 1), cap));
+ }
+ 
+ const Layer = struct {
+@@ -563,23 +570,37 @@ pub const Drafter = struct {
+         try cuda.launch.launch(dr.f_tap, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+     }
+ 
+-    /// Project the 5 tapped hidden states through fc + hidden_norm and append context K/V to all 5 drafter layers.
+-    pub fn record(dr: *Drafter, s: Stream, rows: usize, pos_buf: u64, slot_buf: u64) !void {
++    /// Split prefill record: Step 1 (fc Q4->BF16 GEMM only, overlaps with Layer 63 routed MB1 AR!).
++    pub fn recordFcOnly(dr: *Drafter, s: Stream, rows: usize) !void {
+         const m = dr.m;
+-        const cfg = m.w.cfg;
+-        const v = m.w.view;
+-        const H = cfg.hidden_size;
++        const H = m.w.cfg.hidden_size;
++        const local_H = H / m.w.world;
++        try m.runDense(s, dr.tapbuf, dr.fc, dr.fc_part, rows, local_H, NUM_TAPS * H, .bf16);
++    }
++
++    /// Split prefill record: Step 2a (allGather fc_part -> fc_recv on caller-chosen stream, e.g. s_aux overlapped with L63 res_norm_f(MB1)!).
++    pub fn recordFcGather(dr: *Drafter, s: Stream, rows: usize) !void {
++        const m = dr.m;
++        const H = m.w.cfg.hidden_size;
+         const world = m.w.world;
+         const local_H = H / world;
+-        const local_kv = v.n_kv_heads * cfg.head_dim;
+-
+-        // 1. fc: [rows, 5*H] @ [local_H, 5*H]^T -> fc_part [rows, local_H]
+-        try m.runDense(s, dr.tapbuf, dr.fc, dr.fc_part, rows, local_H, NUM_TAPS * H, .bf16);
+         if (world == 1) {
+             try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.fc_recv, dr.fc_part, rows * local_H * 2, s.handle), "dspark fc self");
+         } else {
+             try m.comm.?.allGather(dr.fc_part, dr.fc_recv, rows * local_H, .bf16, s.handle);
+         }
++    }
++
++    /// Split prefill record: Step 2b (unpack_norm + 5x wkv/rope after fc_recv is ready).
++    pub fn recordAfterGather(dr: *Drafter, s: Stream, rows: usize, pos_buf: u64, slot_buf: u64) !void {
++        const m = dr.m;
++        const cfg = m.w.cfg;
++        const v = m.w.view;
++        const H = cfg.hidden_size;
++        const world = m.w.world;
++        const local_H = H / world;
++        const local_kv = v.n_kv_heads * cfg.head_dim;
++
+         {
+             var a: Args = .{};
+             a.add(dr.fc_recv);
+@@ -592,7 +613,6 @@ pub const Drafter = struct {
+             try cuda.launch.launch(dr.f_unpack_norm, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+         }
+ 
+-        // 2. Reuse target m.b.rope_cs (identical theta=1e6, D=128!) when pos_buf == m.b.pos, else compute dr.rope_cs!
+         const rope_cs_use = if (pos_buf == m.b.pos) m.b.rope_cs else dr.rope_cs;
+         if (pos_buf != m.b.pos) {
+             var a: Args = .{};
+@@ -613,16 +633,16 @@ pub const Drafter = struct {
+             try m.runDense(wkv_s, dr.ctx_h, L.wkv, dr.ctx_kv, rows, 2 * local_kv, H, .bf16);
+             var a: Args = .{};
+             a.add(dr.ctx_kv);
+-            a.add(@as(u64, 0)); // q_norm = null
++            a.add(@as(u64, 0));
+             a.add(L.k_norm);
+             a.add(rope_cs_use);
+             a.add(pos_buf);
+             a.add(slot_buf);
+-            a.add(@as(u64, 0)); // q_out = null
++            a.add(@as(u64, 0));
+             a.add(dr.kc[li]);
+             a.add(dr.vc[li]);
+             a.add(ci(rows));
+-            a.add(ci(0)); // n_q = 0 -> packed [K, V]
++            a.add(ci(0));
+             a.add(ci(v.n_kv_heads));
+             a.add(ci(RING));
+             a.add(RMS_EPS);
+@@ -630,6 +650,13 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    /// Project the 5 tapped hidden states through fc + hidden_norm and append context K/V to all 5 drafter layers.
++    pub fn record(dr: *Drafter, s: Stream, rows: usize, pos_buf: u64, slot_buf: u64) !void {
++        try dr.recordFcOnly(s, rows);
++        try dr.recordFcGather(s, rows);
++        try dr.recordAfterGather(s, rows, pos_buf, slot_buf);
++    }
++
+     fn runDraft(dr: *Drafter, s: Stream, S: usize, attn_bucket: usize) !void {
+         const m = dr.m;
+         const cfg = m.w.cfg;
+@@ -640,7 +667,7 @@ pub const Drafter = struct {
+         const local_kv = v.n_kv_heads * cfg.head_dim;
+         const local_inter = INTER / world;
+         const n = S * DRAFT_BLOCK;
+-        const nch = attnNchOf(attn_bucket);
++        const nch = attnNchOf(attn_bucket, S, @min(MAX_STREAMS, m.slots));
+         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+ 
+         // 1. Anchor token embeddings (target sharded F32 tok_emb -> allGather -> block [S * 8, H])
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index d62f1968..360e66a4 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -183,6 +183,7 @@ pub const Model = struct {
+     f_partition_2phase_128: cuda.Function,
+     f_partition_dyn_128: cuda.Function,
+     f_exl3_r1_k4: cuda.Function,
++    f_exl3_r1_up_k4_fused: cuda.Function,
+     f_exl3_r1_dn_k6_fused: cuda.Function,
+     f_exl3_grp_k4: cuda.Function,
+     f_exl3_grp_k6: cuda.Function,
+@@ -215,6 +216,8 @@ pub const Model = struct {
+     f_residual_norm_bf16: cuda.Function,
+     f_residual_norm_strided_bf16: cuda.Function,
+     f_residual_norm_strided_s8_bf16: cuda.Function,
++    f_residual_norm_strided_tap_bf16: cuda.Function,
++    f_residual_norm_strided_s8_tap_bf16: cuda.Function,
+     f_residual_norm_rot_bf16: cuda.Function,
+     f_residual_norm_rot_s8_bf16: cuda.Function,
+     f_residual_norm_rot_fp8_s8_bf16: cuda.Function,
+@@ -250,6 +253,9 @@ pub const Model = struct {
+     f_q8_tc_m4_bf16: cuda.Function,
+     f_q8_tc_m4_f32: cuda.Function,
+     f_q8_tc_m4_relu2_bf16: cuda.Function,
++    f_q8_tc_m8_bf16: cuda.Function,
++    f_q8_tc_m8_f32: cuda.Function,
++    f_q8_tc_m8_relu2_bf16: cuda.Function,
+     f_q8_tc_m16_bf16: cuda.Function,
+     f_q8_tc_m16_f32: cuda.Function,
+     f_q8_tc_m16_relu2_bf16: cuda.Function,
+@@ -261,6 +267,7 @@ pub const Model = struct {
+     f_q8_tc_m48_relu2_bf16: cuda.Function,
+     f_q8_deq_bf16: cuda.Function,
+     f_quant_bf16_to_s8: cuda.Function,
++    f_quant_bf16_to_s8_256: cuda.Function,
+     f_i32_to_bf16_scale: cuda.Function,
+     f_i32_to_bf16_scale_relu2: cuda.Function,
+     f_i32_to_s8_scale_relu2: cuda.Function,
+@@ -284,7 +291,9 @@ pub const Model = struct {
+     f_attn_decode_tc: cuda.Function,
+     f_attn_verify_tc: cuda.Function,
+     f_attn_verify_tc_b10: cuda.Function,
++    f_attn_verify_tc_b10_bf16po: cuda.Function,
+     f_attn_merge: cuda.Function,
++    f_attn_merge_bf16: cuda.Function,
+     f_attn_prefill_tc: cuda.Function,
+     f_attn_prefill_fp8_qk: cuda.Function,
+     f_attn_prefill_fp8_qk_pv: cuda.Function,
+@@ -396,6 +405,7 @@ pub const Model = struct {
+         m.f_partition_2phase_128 = try m.exl3_ex.mod.function("ergo_partition_items_2phase_128");
+         m.f_partition_dyn_128 = try m.exl3_ex.mod.function("ergo_partition_items_dyn_128");
+         m.f_exl3_r1_k4 = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_k4");
++        m.f_exl3_r1_up_k4_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_up_k4_fused");
+         m.f_exl3_r1_dn_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_dn_k6_fused");
+         m.f_exl3_grp_k4 = try m.exl3_ex.mod.function("ergo_exl3_grouped_k4");
+         m.f_exl3_grp_k6 = try m.exl3_ex.mod.function("ergo_exl3_grouped_k6");
+@@ -439,6 +449,8 @@ pub const Model = struct {
+         m.f_residual_norm_bf16 = try m.m_glue.function("ergo_residual_norm_bf16");
+         m.f_residual_norm_strided_bf16 = try m.m_glue.function("ergo_residual_norm_strided_bf16");
+         m.f_residual_norm_strided_s8_bf16 = try m.m_glue.function("ergo_residual_norm_strided_s8_bf16");
++        m.f_residual_norm_strided_tap_bf16 = try m.m_glue.function("ergo_residual_norm_strided_tap_bf16");
++        m.f_residual_norm_strided_s8_tap_bf16 = try m.m_glue.function("ergo_residual_norm_strided_s8_tap_bf16");
+         m.f_residual_norm_rot_bf16 = try m.m_glue.function("ergo_residual_norm_rot_bf16");
+         m.f_residual_norm_rot_s8_bf16 = try m.m_glue.function("ergo_residual_norm_rot_s8_bf16");
+         m.f_residual_norm_rot_fp8_s8_bf16 = try m.m_glue.function("ergo_residual_norm_rot_fp8_s8_bf16");
+@@ -474,6 +486,9 @@ pub const Model = struct {
+         m.f_q8_tc_m4_bf16 = try m.m_glue.function("ergo_q8_tc_m4_bf16");
+         m.f_q8_tc_m4_f32 = try m.m_glue.function("ergo_q8_tc_m4_f32");
+         m.f_q8_tc_m4_relu2_bf16 = try m.m_glue.function("ergo_q8_tc_m4_relu2_bf16");
++        m.f_q8_tc_m8_bf16 = try m.m_glue.function("ergo_q8_tc_m8_bf16");
++        m.f_q8_tc_m8_f32 = try m.m_glue.function("ergo_q8_tc_m8_f32");
++        m.f_q8_tc_m8_relu2_bf16 = try m.m_glue.function("ergo_q8_tc_m8_relu2_bf16");
+         m.f_q8_tc_m16_bf16 = try m.m_glue.function("ergo_q8_tc_m16_bf16");
+         m.f_q8_tc_m16_f32 = try m.m_glue.function("ergo_q8_tc_m16_f32");
+         m.f_q8_tc_m16_relu2_bf16 = try m.m_glue.function("ergo_q8_tc_m16_relu2_bf16");
+@@ -485,6 +500,7 @@ pub const Model = struct {
+         m.f_q8_tc_m48_relu2_bf16 = try m.m_glue.function("ergo_q8_tc_m48_relu2_bf16");
+         m.f_q8_deq_bf16 = try m.m_glue.function("ergo_q8_dequant_bf16");
+         m.f_quant_bf16_to_s8 = try m.m_glue.function("ergo_quant_bf16_to_s8");
++        m.f_quant_bf16_to_s8_256 = try m.m_glue.function("ergo_quant_bf16_to_s8_256");
+         m.f_i32_to_bf16_scale = try m.m_glue.function("ergo_i32_to_bf16_scale");
+         m.f_i32_to_bf16_scale_relu2 = try m.m_glue.function("ergo_i32_to_bf16_scale_relu2");
+         m.f_i32_to_s8_scale_relu2 = try m.m_glue.function("ergo_i32_to_s8_scale_relu2");
+@@ -508,7 +524,9 @@ pub const Model = struct {
+         m.f_attn_decode_tc = try m.m_attn.function("ergo_attn_decode_fp8_tc");
+         m.f_attn_verify_tc = try m.m_attn.function("ergo_attn_verify_fp8_tc");
+         m.f_attn_verify_tc_b10 = try m.m_attn.function("ergo_attn_verify_fp8_tc_b10");
++        m.f_attn_verify_tc_b10_bf16po = try m.m_attn.function("ergo_attn_verify_fp8_tc_b10_bf16po");
+         m.f_attn_merge = try m.m_attn.function("ergo_attn_merge");
++        m.f_attn_merge_bf16 = try m.m_attn.function("ergo_attn_merge_bf16");
+         m.f_attn_prefill_tc = try m.m_attn.function("ergo_attn_prefill_fp8_tc");
+         m.f_attn_prefill_fp8_qk = try m.m_attn.function("ergo_attn_prefill_fp8_qk");
+         m.f_attn_prefill_fp8_qk_pv = try m.m_attn.function("ergo_attn_prefill_fp8_qk_pv");
+@@ -556,6 +574,7 @@ pub const Model = struct {
+             .rank = try m.arena.alloc(P * 4),
+             .hist = try m.arena.alloc(nblk_plan * v.local_experts * 4),
+         };
++        const zc_pr = if (m.roce_multi) |rm| rm.zeroCopyPartialRecv() else null;
+         m.b = .{
+             .ids = try m.arena.alloc(MAX_ROWS * 8),
+             .pos = try m.arena.alloc(MAX_ROWS * 4),
+@@ -583,8 +602,8 @@ pub const Model = struct {
+             .ex_ids = try m.arena.alloc(v.local_experts * 4),
+             .ex_count = try m.arena.alloc(4),
+             .ex_members = try m.arena.alloc(v.local_experts * PROMPT_THRESH * 4),
+-            .partial = try m.arena.alloc(max_partial_bytes),
+-            .recv = try m.arena.alloc(max_recv_bytes),
++            .partial = if (zc_pr) |pr| pr[0] else try m.arena.alloc(max_partial_bytes),
++            .recv = if (zc_pr) |pr| pr[1] else try m.arena.alloc(max_recv_bytes),
+             .logits = try m.arena.alloc(MAX_DECODE_ROWS * cfg.vocab_size * 2), // BF16 logits (2x smaller!)
+             .argmax = try m.arena.alloc(MAX_DECODE_ROWS * 4),
+             .argmax_pairs = try m.arena.alloc(MAX_DECODE_ROWS * 16),
+@@ -711,7 +730,13 @@ pub const Model = struct {
+             try cuda.launch.launch(f, .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+             return;
+         }
+-        if (rows >= 5 and (k & 127) == 0) {
++        if (rows >= 5 and rows <= 8 and (k & 127) == 0) {
++            const gx = u((n + 31) / 32);
++            const f = if (out == .f32) m.f_q8_tc_m8_f32 else if (relu2) m.f_q8_tc_m8_relu2_bf16 else m.f_q8_tc_m8_bf16;
++            try cuda.launch.launch(f, .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            return;
++        }
++        if (rows >= 9 and (k & 127) == 0) {
+             const gx = u((n + 31) / 32);
+             if (rows <= 16) {
+                 const f = if (out == .f32) m.f_q8_tc_m16_f32 else if (relu2) m.f_q8_tc_m16_relu2_bf16 else m.f_q8_tc_m16_bf16;
+@@ -816,7 +841,7 @@ pub const Model = struct {
+     }
+ 
+     fn canW8A8QkvFused(m: *const Model, mat: DenseMat, rows: usize, k: usize) bool {
+-        return m.prefill_w8a8 and m.prefill_w8a8_fused and m.prefill_w8a8_qkv and mat.is_q8 and rows >= 256 and (k & 63) == 0 and m.w.cfg.head_dim == 128;
++        return m.prefill_w8a8 and m.prefill_w8a8_fused and m.prefill_w8a8_qkv and mat.is_q8 and rows >= 128 and (k & 63) == 0 and m.w.cfg.head_dim == 128;
+     }
+ 
+     fn useShardedZeroUnpack(m: *const Model) bool {
+@@ -853,7 +878,11 @@ pub const Model = struct {
+             qa.add(sc_ptr);
+             qa.add(ci(rows));
+             qa.add(ci(k));
+-            try cuda.launch.launch(m.f_quant_bf16_to_s8, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &qa);
++            if (k <= 2048) {
++                try cuda.launch.launch(m.f_quant_bf16_to_s8_256, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &qa);
++            } else {
++                try cuda.launch.launch(m.f_quant_bf16_to_s8, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &qa);
++            }
+         }
+         try m.runW8A8FusedPreQuant(s, xq_ptr, sc_ptr, mat, y, rows, n, k, relu2);
+     }
+@@ -1125,7 +1154,14 @@ pub const Model = struct {
+             }
+             const emb_use_ar = m.w.world > 1 and (m.roce_sum or (rows * H * 4 > m.roce_max_bytes));
+             if (emb_use_ar) {
+-                try m.comm.?.allReduce(m.b.partial, m.b.recv, rows * H, .f32, .sum, s.handle);
++                if (prefill_slot == null and rows * H * 4 > m.roce_max_bytes and m.roce_max_bytes >= 16 * H * 4) {
++                    const r0 = rows / 2;
++                    const r1 = rows - r0;
++                    try m.comm.?.allReduce(m.b.partial, m.b.recv, r0 * H, .f32, .sum, s.handle);
++                    try m.comm.?.allReduce(m.b.partial + r0 * H * 4, m.b.recv + r0 * H * 4, r1 * H, .f32, .sum, s.handle);
++                } else {
++                    try m.comm.?.allReduce(m.b.partial, m.b.recv, rows * H, .f32, .sum, s.handle);
++                }
+             } else {
+                 try m.gatherF32(s, m.b.partial, m.b.recv, rows * H);
+             }
+@@ -1159,7 +1195,9 @@ pub const Model = struct {
+         }
+ 
+         // Build contiguous same-slot groups once per decode/verify step (CUDA-graph safe!)
+-        if (prefill_slot == null and rows >= 2 and dec_attn_mode != 2) {
++        const attn_mode_kind: u32 = dec_attn_mode & 3;
++        const attn_is_multi: bool = (dec_attn_mode & 4) != 0;
++        if (prefill_slot == null and rows >= 2 and attn_mode_kind != 2) {
+             var a: Args = .{};
+             a.add(m.b.slot);
+             a.add(m.b.attn_grp_start);
+@@ -1169,9 +1207,9 @@ pub const Model = struct {
+             try cuda.launch.launch(m.f_attn_build_groups, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+         }
+ 
+-        // 2. 64 layers (2-bucket split-K global decode: 16 chunks <=4K; >4K: 48 chunks -> exact 96 CTAs = 2/SM on w1!)
++        // 2. 64 layers (slot-aware split-K global decode: 16 chunks <=4K; >4K: 18 chunks multi-slot -> 144 CTAs = 3/SM, 48 chunks C=1 -> 96 CTAs = 2/SM!)
+         const ck_global: usize = CK;
+-        const nch_global: usize = if (attn_bucket == 0) 16 else 48;
++        const nch_global: usize = if (attn_bucket == 0) 16 else if (attn_is_multi) 18 else 48;
+         const f_prefill_attn = if (m.prefill_fp8_qk) (if (m.prefill_fp8_pv) m.f_attn_prefill_fp8_qk_pv else m.f_attn_prefill_fp8_qk) else m.f_attn_prefill_tc;
+         const qkv_dim = (v.n_heads + 2 * v.n_kv_heads) * cfg.head_dim;
+         const local_q = v.n_heads * cfg.head_dim;
+@@ -1179,6 +1217,8 @@ pub const Model = struct {
+         const w_deq_slot1 = m.b.w_deq + 48 * 1024 * 1024;
+         const m0_raw: usize = if (m.prefill_m0_override >= 512 and m.prefill_m0_override + 512 <= rows)
+             (m.prefill_m0_override + 15) & ~@as(usize, 15)
++        else if (rows >= 512)
++            (((rows / 2) + 64) / 128) * 128
+         else
+             ((rows / 2) + 15) & ~@as(usize, 15);
+         const can_mb_pipe = prefill_slot != null and m.prefill_pipeline and m.w.world > 1 and
+@@ -1360,9 +1400,10 @@ pub const Model = struct {
+                 try m.comm.?.allReduce(m.b.partial, m.b.recv, m0 * H, .bf16, .sum, m.s_aux.handle);
+                 try m.ev_ar_done.record(m.s_aux);
+ 
+-                // Finish previous layer's res_norm_f(MB1) on s (prev routed MB1 already completed during Attn MB0!)
++                // Finish previous layer's res_norm_f(MB1) [+ fused DSpark tap!] on s (prev routed MB1 already completed during Attn MB0!)
+                 if (prev_mb1_pending) {
+                     const pL = m.w.layers[prev_li];
++                    const prev_tap: ?usize = if (m.dr) |dr| dr.tapIndex(prev_li) else null;
+                     try s.wait(m.ev_mb1_ar_done);
+                     if (prev_mb1_want_s8) {
+                         var a: Args = .{};
+@@ -1374,12 +1415,24 @@ pub const Model = struct {
+                         a.add(m.b.res + m0 * H * 4);
+                         a.add(qkv_xq1_ptr);
+                         a.add(qkv_sc1_ptr);
+-                        a.add(ci(m1));
+-                        a.add(ci(H));
+-                        a.add(ci(1));
+-                        a.add(ci(rows));
+-                        a.add(cfg.rms_eps);
+-                        try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        if (prev_tap) |ti| {
++                            a.add(m.dr.?.tapbuf + m0 * dspark.NUM_TAPS * H * 2);
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_tap_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
+                         mb1_is_s8 = true;
+                     } else {
+                         var a: Args = .{};
+@@ -1390,19 +1443,28 @@ pub const Model = struct {
+                         a.add(L.attention_norm);
+                         a.add(m.b.res + m0 * H * 4);
+                         a.add(m.b.normed + m0 * H * 2);
+-                        a.add(ci(m1));
+-                        a.add(ci(H));
+-                        a.add(ci(1));
+-                        a.add(ci(rows));
+-                        a.add(cfg.rms_eps);
+-                        try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        if (prev_tap) |ti| {
++                            a.add(m.dr.?.tapbuf + m0 * dspark.NUM_TAPS * H * 2);
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_tap_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
+                         mb1_is_s8 = false;
+                     }
+-                    if (m.dr) |dr| {
+-                        if (dr.tapIndex(prev_li)) |ti| {
+-                            try dr.tapAt(s, m.b.res, m0, m1, ti);
+-                            if (ti + 1 == dspark.NUM_TAPS) pending_dr_record = true;
+-                        }
++                    if (prev_tap) |ti| {
++                        if (ti + 1 == dspark.NUM_TAPS) pending_dr_record = true;
+                     }
+                     prev_mb1_pending = false;
+                 }
+@@ -2133,6 +2195,7 @@ pub const Model = struct {
+                     break :blk m.canPrefillW8A8(nL.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
+                         m.canPrefillW8A8(nL.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024);
+                 };
++                const cur_tap: ?usize = if (m.dr) |dr| dr.tapIndex(li) else null;
+                 try s.wait(m.ev_ar_done);
+                 if (next_w8a8_qkv) {
+                     var a: Args = .{};
+@@ -2144,12 +2207,24 @@ pub const Model = struct {
+                     a.add(m.b.res);
+                     a.add(qkv_xq0_ptr);
+                     a.add(qkv_sc0_ptr);
+-                    a.add(ci(m0));
+-                    a.add(ci(H));
+-                    a.add(ci(1));
+-                    a.add(ci(rows));
+-                    a.add(cfg.rms_eps);
+-                    try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    if (cur_tap) |ti| {
++                        a.add(m.dr.?.tapbuf);
++                        a.add(ci(m0));
++                        a.add(ci(H));
++                        a.add(ci(1));
++                        a.add(ci(rows));
++                        a.add(ci(dspark.NUM_TAPS));
++                        a.add(ci(ti));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_strided_s8_tap_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    } else {
++                        a.add(ci(m0));
++                        a.add(ci(H));
++                        a.add(ci(1));
++                        a.add(ci(rows));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    }
+                     mb0_is_s8 = true;
+                 } else {
+                     var a: Args = .{};
+@@ -2160,23 +2235,38 @@ pub const Model = struct {
+                     a.add(next_norm);
+                     a.add(m.b.res);
+                     a.add(m.b.normed);
+-                    a.add(ci(m0));
+-                    a.add(ci(H));
+-                    a.add(ci(1));
+-                    a.add(ci(rows));
+-                    a.add(cfg.rms_eps);
+-                    try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    if (cur_tap) |ti| {
++                        a.add(m.dr.?.tapbuf);
++                        a.add(ci(m0));
++                        a.add(ci(H));
++                        a.add(ci(1));
++                        a.add(ci(rows));
++                        a.add(ci(dspark.NUM_TAPS));
++                        a.add(ci(ti));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_strided_tap_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    } else {
++                        a.add(ci(m0));
++                        a.add(ci(H));
++                        a.add(ci(1));
++                        a.add(ci(rows));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    }
+                     mb0_is_s8 = false;
+                 }
+                 if (do_prof) try pev[10].record(s);
+ 
+                 const flush_now = (li + 1 == cfg.num_layers);
+-                if (m.dr) |dr| {
+-                    if (dr.tapIndex(li)) |ti| {
+-                        try dr.tapAt(s, m.b.res, 0, m0, ti);
+-                    }
+-                }
+                 if (flush_now) {
++                    // Tap #5 (L=61) already finished at start of L62! Hoist dr.fc GEMM (~14 ms) BEFORE waiting on L63 AR(routed MB1) to hide 100% of final AR stall!
++                    var fc_hoisted = false;
++                    if (m.dr) |dr| {
++                        if (pending_dr_record) {
++                            try dr.recordFcOnly(s, rows);
++                            fc_hoisted = true;
++                        }
++                    }
+                     try s.wait(m.ev_mb1_ar_done);
+                     if (next_w8a8_qkv) {
+                         var a: Args = .{};
+@@ -2188,12 +2278,24 @@ pub const Model = struct {
+                         a.add(m.b.res + m0 * H * 4);
+                         a.add(qkv_xq1_ptr);
+                         a.add(qkv_sc1_ptr);
+-                        a.add(ci(m1));
+-                        a.add(ci(H));
+-                        a.add(ci(1));
+-                        a.add(ci(rows));
+-                        a.add(cfg.rms_eps);
+-                        try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        if (cur_tap) |ti| {
++                            a.add(m.dr.?.tapbuf + m0 * dspark.NUM_TAPS * H * 2);
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_tap_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
+                         mb1_is_s8 = true;
+                     } else {
+                         var a: Args = .{};
+@@ -2204,21 +2306,37 @@ pub const Model = struct {
+                         a.add(next_norm);
+                         a.add(m.b.res + m0 * H * 4);
+                         a.add(m.b.normed + m0 * H * 2);
+-                        a.add(ci(m1));
+-                        a.add(ci(H));
+-                        a.add(ci(1));
+-                        a.add(ci(rows));
+-                        a.add(cfg.rms_eps);
+-                        try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        if (cur_tap) |ti| {
++                            a.add(m.dr.?.tapbuf + m0 * dspark.NUM_TAPS * H * 2);
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_tap_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
+                         mb1_is_s8 = false;
+                     }
+                     if (m.dr) |dr| {
+-                        if (dr.tapIndex(li)) |ti| {
+-                            try dr.tapAt(s, m.b.res, m0, m1, ti);
++                        if (cur_tap) |ti| {
+                             if (ti + 1 == dspark.NUM_TAPS) pending_dr_record = true;
+                         }
+                         if (pending_dr_record) {
+-                            try dr.record(s, rows, m.b.pos, m.b.slot);
++                            if (fc_hoisted) {
++                                try dr.recordFcGather(s, rows);
++                                try dr.recordAfterGather(s, rows, m.b.pos, m.b.slot);
++                            } else {
++                                try dr.record(s, rows, m.b.pos, m.b.slot);
++                            }
+                             pending_dr_record = false;
+                         }
+                     }
+@@ -2390,7 +2508,8 @@ pub const Model = struct {
+                 // TensorCore GQA-grouped split-K FP8 decode (block-verify when rows >= 2 shares K/V loads across slot rows!)
+                 const ck = if (L.is_local) LOCAL_CK else ck_global;
+                 const nch = if (L.is_local) LOCAL_NCH else nch_global;
+-                if (rows >= 2 and dec_attn_mode != 2) {
++                const use_bf16_po = (!L.is_local and attn_bucket >= 1 and rows >= 2 and attn_mode_kind == 1 and attn_is_multi);
++                if (rows >= 2 and attn_mode_kind != 2) {
+                     var a: Args = .{};
+                     a.add(m.b.q);
+                     a.add(kv.kc);
+@@ -2414,11 +2533,9 @@ pub const Model = struct {
+                     a.add(ci(ck));
+                     a.add(ci(nch));
+                     a.add(local_scale);
+-                    // Invariant: decode/verify rows are grouped contiguously per active slot (<= m.slots groups, each <= 16 rows).
+-                    // dec_attn_mode: 1 = b10 (5 warps, 3 blk/SM), 0 = verify_tc (8 warps), 2 = decode_tc (max_slot_rows == 1).
+-                    const max_attn_grps = @min(rows, m.slots);
+-                    const use_b10 = (dec_attn_mode == 1);
+-                    const vf = if (use_b10) m.f_attn_verify_tc_b10 else m.f_attn_verify_tc;
++                    const max_attn_grps: usize = if (!attn_is_multi) 1 else @min(rows, m.slots);
++                    const use_b10 = (attn_mode_kind == 1);
++                    const vf = if (use_bf16_po) m.f_attn_verify_tc_b10_bf16po else if (use_b10) m.f_attn_verify_tc_b10 else m.f_attn_verify_tc;
+                     const vblk: u32 = if (use_b10) 160 else 256;
+                     try cuda.launch.launch(vf, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(max_attn_grps), .z = u(nch) }, .block = .{ .x = vblk, .y = 1, .z = 1 } }, s, &a);
+                 } else {
+@@ -2453,7 +2570,8 @@ pub const Model = struct {
+                     a.add(ci(rows));
+                     a.add(ci(v.n_heads));
+                     a.add(ci(nch));
+-                    try cuda.launch.launch(m.f_attn_merge, .{ .grid = .{ .x = u(v.n_heads), .y = u(rows), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                    const mf = if (use_bf16_po) m.f_attn_merge_bf16 else m.f_attn_merge;
++                    try cuda.launch.launch(mf, .{ .grid = .{ .x = u(v.n_heads), .y = u(rows), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                 }
+             }
+             if (do_prof) try pev[3].record(s);
+@@ -2819,7 +2937,7 @@ pub const Model = struct {
+                             try cuda.launch.launch(m.exl3_ex.prompt.rotate, .{ .grid = .{ .x = u(rows), .y = u(H / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                         }
+                         if (rows == 1) {
+-                            // Specialized C=1 up_proj (2KB SMEM, K2=4) -> up_epi -> fused down_proj (STAGES=4, SWAP_XY, K2=6, sk=1 -> BF16 ey!)
++                            // Fused C=1 up_proj (STAGES=2, SWAP_XY, K2=4, 0 spills -> half xd!) + fused down_proj (STAGES=2, SWAP_XY, K2=6 -> BF16 ey!)
+                             {
+                                 var a: Args = .{};
+                                 a.add(m.b.xu);
+@@ -2827,26 +2945,12 @@ pub const Model = struct {
+                                 a.add(m.b.ex_ids);
+                                 a.add(m.b.ex_count);
+                                 a.add(m.b.ex_members);
+-                                a.add(m.b.z);
+-                                a.add(ci(H));
+-                                a.add(ci(I));
+-                                a.add(ci(P));
+-                                a.add(ci(up_sk));
+-                                a.add(ci(top_k));
+-                                try cuda.launch.launch(m.f_exl3_r1_k4, .{ .grid = .{ .x = u(maxu), .y = u(I / 128), .z = u(up_sk) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+-                            }
+-                            {
+-                                var a: Args = .{};
+-                                a.add(m.b.z);
+-                                a.add(m.b.pick);
+                                 a.add(L.experts.svh_up);
+                                 a.add(L.experts.suh_dn);
+                                 a.add(m.b.xd);
+-                                a.add(ci(P));
++                                a.add(ci(H));
+                                 a.add(ci(I));
+-                                a.add(ci(up_sk));
+-                                a.add(ci(v.local_experts));
+-                                try cuda.launch.launch(m.f_up_epi, .{ .grid = .{ .x = u(P), .y = u(I / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                                try cuda.launch.launch(m.f_exl3_r1_up_k4_fused, .{ .grid = .{ .x = u(I / 128), .y = u(maxu), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                             {
+                                 var a: Args = .{};
+@@ -2863,7 +2967,7 @@ pub const Model = struct {
+                                 try cuda.launch.launch(m.f_exl3_r1_dn_k6_fused, .{ .grid = .{ .x = u(H / 128), .y = u(maxu), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                         } else if (use_plan_dec) {
+-                            // Wide-decode compact p_plan consumption: tile=32 for rows>=25 (eliminates 2x hot-expert reload!), tile=16 for 17..24
++                            // Wide-decode compact p_plan consumption: SWAP_XY=true on up_k4, WK=4 3 blk/SM on dn_k6!
+                             const tile_w: usize = if (use_plan32) 32 else 16;
+                             const items_pl = maxu + (P - maxu) / tile_w;
+                             const f_up_pl = if (use_plan32) m.f_exl3_grp_up_k4_plan32_fused else m.f_exl3_grp_up_k4_plan_fused;
+@@ -2881,7 +2985,7 @@ pub const Model = struct {
+                                 a.add(ci(H));
+                                 a.add(ci(I));
+                                 a.add(ci(top_k)); // xdiv = top_k
+-                                try cuda.launch.launch(f_up_pl, .{ .grid = .{ .x = u(items_pl), .y = u(I / 128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                                try cuda.launch.launch(f_up_pl, .{ .grid = .{ .x = u(I / 128), .y = u(items_pl), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                             {
+                                 var a: Args = .{};
+@@ -2898,7 +3002,7 @@ pub const Model = struct {
+                                 try cuda.launch.launch(f_dn_pl, .{ .grid = .{ .x = u(H / 128), .y = u(items_pl), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                         } else {
+-                            // Fused multi-row (rows=2..255) K2=4 up (W8 S2) + K2=6 down (W8 S4 SWAP_XY SKIP_X1 -> 231 GB/s!)
++                            // Fused multi-row (rows=2..16) K2=4 up (W8 S2 SWAP_XY) + K2=6 down (WK4 WN2 3 blk/SM SWAP_XY!)
+                             {
+                                 var a: Args = .{};
+                                 a.add(m.b.xu);
+@@ -2914,7 +3018,7 @@ pub const Model = struct {
+                                 a.add(ci(rows));
+                                 a.add(ci(top_k));
+                                 a.add(ci(top_k)); // xdiv = top_k
+-                                try cuda.launch.launch(m.f_exl3_grp_up_k4_fused, .{ .grid = .{ .x = u(maxu), .y = u(I / 128), .z = u(mt) }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                                try cuda.launch.launch(m.f_exl3_grp_up_k4_fused, .{ .grid = .{ .x = u(I / 128), .y = u(maxu), .z = u(mt) }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                             }
+                             {
+                                 var a: Args = .{};
+@@ -3179,6 +3283,7 @@ pub const Model = struct {
+         var max_end: usize = 1;
+         var max_slot_rows: usize = 1;
+         var cur_slot_rows: usize = 0;
++        var num_slot_grps: usize = 0;
+         var prev_slot: u32 = 0xFFFF_FFFF;
+         for (rows, 0..) |r, i| {
+             st.ids[i] = r.token;
+@@ -3190,6 +3295,7 @@ pub const Model = struct {
+             } else {
+                 prev_slot = r.slot;
+                 cur_slot_rows = 1;
++                num_slot_grps += 1;
+             }
+             if (cur_slot_rows > max_slot_rows) max_slot_rows = cur_slot_rows;
+         }
+@@ -3198,7 +3304,8 @@ pub const Model = struct {
+         try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.slot, &st.slot, rows.len * 4, s.handle), "ergo slot");
+ 
+         const ab = attnBucketOf(max_end);
+-        const dec_attn_mode: u32 = if (max_slot_rows <= 1) 2 else if (max_slot_rows <= 10) 1 else 0;
++        const attn_kind: u32 = if (max_slot_rows <= 1) 2 else if (max_slot_rows <= 10) 1 else 0;
++        const dec_attn_mode: u32 = attn_kind | (if (num_slot_grps > 1) @as(u32, 4) else 0);
+         if (m.no_graph) {
+             try m.launchBody(s, rows.len, ab, null, 0, head_mode, dec_attn_mode);
+         } else {
+@@ -3242,9 +3349,9 @@ pub const Model = struct {
+             h_pos[i] = @intCast(p0 + i);
+             h_slot[i] = @intCast(slot);
+         }
+-        // Deduplicate unique token IDs on CPU for prefill chunks >= 256 (cuts 128 MiB unoverlapped F32 emb AR by 3-5x!)
++        // Deduplicate unique token IDs on CPU for prefill chunks >= 64 (cuts unoverlapped F32 emb AR on Short-223t too!)
+         m.pf_uniq_count = 0;
+-        if (m.w.world > 1 and tokens.len >= 256) {
++        if (m.w.world > 1 and tokens.len >= 64) {
+             const HT_SIZE: usize = 8192;
+             const HT_MASK: usize = HT_SIZE - 1;
+             var ht_key: [HT_SIZE]i64 = @splat(-1);
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 29d064d3..6f0a2f78 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -98,6 +98,8 @@ pub const Lanes = struct {
+     shared_draft_ms: f64 = 8.0,
+     conf_log: bool = false,
+     conf_cal: bool = true,
++    conf_cal_greedy: bool = false,
++    cal_coherent: bool = false,
+     alloc_shared_drafts: bool = false,
+     plain_guard: bool = false,
+ 
+@@ -178,19 +180,35 @@ pub const Lanes = struct {
+     }
+ 
+     fn timeForward(l: *Lanes, io: std.Io, rows: []fwd.Row, warm: usize, reps: usize, rng: *std.Random.DefaultPrng, V: usize) !f64 {
++        // Coherent-token calibration (TF_ERGO_CAL_COHERENT=1): uses a realistic correlated working set of tokens
++        // across rows/slots (matching ~25-30% MoE expert reuse in live prose/code) so verify slopes are not
++        // inflated by uniform-random routing and observeOverhead is not clamped to 0.0 ms!
+         const fill = struct {
+-            fn f(rs: []fwd.Row, r: *std.Random.DefaultPrng, v: usize) void {
+-                for (rs) |*x| x.token = @intCast(1000 + r.random().uintLessThan(usize, v - 2000));
++            fn f(rs: []fwd.Row, r: *std.Random.DefaultPrng, v: usize, coherent: bool) void {
++                if (!coherent or rs.len <= 1) {
++                    for (rs) |*x| x.token = @intCast(1000 + r.random().uintLessThan(usize, v - 2000));
++                    return;
++                }
++                var pool: [12]i64 = undefined;
++                for (&pool) |*p| p.* = @intCast(1000 + r.random().uintLessThan(usize, v - 2000));
++                for (rs, 0..) |*x, i| {
++                    // ~35% chance to draw from shared coherent pool (frequent syntax/function tokens), else fresh distinct token
++                    if ((i % 3) != 0) {
++                        x.token = pool[r.random().uintLessThan(usize, pool.len)];
++                    } else {
++                        x.token = @intCast(1000 + r.random().uintLessThan(usize, v - 2000));
++                    }
++                }
+             }
+         }.f;
+         for (0..warm) |_| {
+-            fill(rows, rng, V);
++            fill(rows, rng, V, l.cal_coherent);
+             try l.e.forwardGreedy(rows);
+         }
+         var ms: [16]f64 = undefined;
+         const n = @min(reps, ms.len);
+         for (0..n) |i| {
+-            fill(rows, rng, V);
++            fill(rows, rng, V, l.cal_coherent);
+             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+             try l.e.forwardGreedy(rows);
+             ms[i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+@@ -359,35 +377,39 @@ pub const Lanes = struct {
+             l.ncosts = max_window;
+         }
+ 
+-        // Warm sampled (logits_bf16) decode graphs for ALL widths 1..MAX_DECODE_ROWS at bucket 0 (<=4K)
+-        // AND warm bucket 1 (>4K, nch=64) for widths 1..BLOCK (both greedy & sampled) so ZERO mid-request capture stalls ever occur!
++        // Warm ALL decode graphs (lone is_multi=0 & multi-slot is_multi=1, greedy & sampled, bucket 0 <=4K & bucket 1 >4K)
++        // so ZERO mid-request CUDA graph capture stalls ever occur!
+         {
+             const S_warm = e.model.slots;
+             var rules: [fwd.MAX_DECODE_ROWS]cuda.sample.Rule = @splat(greedy_rule);
+             var metas: [fwd.MAX_DECODE_ROWS]i32 = undefined;
+             for (0..fwd.MAX_DECODE_ROWS) |j| metas[j] = @intCast(64 + j);
+-            for (1..fwd.MAX_DECODE_ROWS + 1) |w| {
+-                const active_s = if (w <= 10) 1 else @min(S_warm, w);
+-                var idx: usize = 0;
+-                for (0..active_s) |sl| {
+-                    const cnt = w / active_s + @as(usize, if (sl < w % active_s) 1 else 0);
+-                    for (0..cnt) |j| {
+-                        rows[idx] = .{ .slot = @intCast(sl), .pos = @intCast(64 + j), .token = 1000 };
+-                        idx += 1;
+-                    }
+-                }
++            // 1. Lone (is_multi=0): w=1..max_window (covers w=1..9 b10 AND w=11..16 mode=0 context copies!)
++            for (1..max_window + 1) |w| {
++                for (0..w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 1000 };
++                try e.forwardGreedy(rows[0..w]);
+                 try e.forwardSample(rows[0..w], rules[0..w], metas[0..w]);
+             }
+-            // Warm bucket-1 (>4K context) for lone w=1..9 AND ALL shared widths 10..36 so >4K C=2/C=4 never stalls!
+             const long_max = @min(dspark.BLOCK, fwd.MAX_DECODE_ROWS);
+             for (1..long_max + 1) |w| {
+                 for (0..w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(5000 + j), .token = 1000 };
+                 try e.forwardGreedy(rows[0..w]);
+                 try e.forwardSample(rows[0..w], rules[0..w], metas[0..w]);
+             }
+-            for (10..fwd.MAX_DECODE_ROWS + 1) |w| {
++            // 2. Multi-slot (is_multi=1): w=2..MAX_DECODE_ROWS at bucket 0 (<=4K) AND bucket 1 (>4K)
++            for (2..fwd.MAX_DECODE_ROWS + 1) |w| {
+                 const active_s = @min(S_warm, w);
+                 var idx: usize = 0;
++                for (0..active_s) |sl| {
++                    const cnt = w / active_s + @as(usize, if (sl < w % active_s) 1 else 0);
++                    for (0..cnt) |j| {
++                        rows[idx] = .{ .slot = @intCast(sl), .pos = @intCast(64 + j), .token = 1000 };
++                        idx += 1;
++                    }
++                }
++                try e.forwardGreedy(rows[0..w]);
++                try e.forwardSample(rows[0..w], rules[0..w], metas[0..w]);
++                idx = 0;
+                 for (0..active_s) |sl| {
+                     const cnt = w / active_s + @as(usize, if (sl < w % active_s) 1 else 0);
+                     for (0..cnt) |j| {
+@@ -639,7 +661,8 @@ pub const Lanes = struct {
+                         acc += 1;
+                     } else break;
+                 }
+-                if (l.conf_cal and w.stream.sampling != null) {
++                const is_samp = (w.stream.sampling != null and w.stream.sampling.?.temperature > 0.0);
++                if (l.conf_cal and (is_samp or l.conf_cal_greedy)) {
+                     const reached: usize = @min(@as(usize, w.held), @as(usize, acc) + 1);
+                     for (0..reached) |j| {
+                         const hit: f64 = if (j < acc) 1.0 else 0.0;
+@@ -686,10 +709,11 @@ pub const Lanes = struct {
+         const lane = l.lanes.getPtr(s) orelse return false;
+         if (lane.nheld == 0 or out.len > lane.nheld) return false;
+         var reach: f64 = 1.0;
+-        const sampled_stream = (s.sampling != null);
++        const sampled_stream = (s.sampling != null and s.sampling.?.temperature > 0.0);
++        const do_cal = l.conf_cal and (sampled_stream or l.conf_cal_greedy);
+         const prior: f64 = 4.0;
+         var g_ratio: f64 = 1.0;
+-        if (l.conf_cal and sampled_stream) {
++        if (do_cal) {
+             var tot_k: f64 = 0.0;
+             var tot_p: f64 = 0.0;
+             for (0..dspark.DRAFTS) |k| {
+@@ -700,7 +724,7 @@ pub const Lanes = struct {
+         }
+         for (out, lane.held_conf[0..out.len], 0..) |*o, c, j| {
+             var q = std.math.clamp(@as(f64, c), 0.0, 1.0);
+-            if (l.conf_cal and sampled_stream) {
++            if (do_cal) {
+                 const ratio = std.math.clamp((lane.cal_kept[j] + prior * g_ratio) / (lane.cal_pred[j] + prior), 0.55, 1.35);
+                 q = std.math.clamp(q * ratio, 0.0, 0.995);
+             }
+@@ -845,6 +869,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .free = if (su.slots == 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(su.slots)) - 1,
+             .conf_log = (envGet("TF_ERGO_CONF_LOG") != null),
+             .conf_cal = envBoolDefault("TF_ERGO_CONF_CAL", true),
++            .conf_cal_greedy = envBoolDefault("TF_ERGO_CONF_CAL_GREEDY", false),
++            .cal_coherent = envBoolDefault("TF_ERGO_CAL_COHERENT", false),
+             .alloc_shared_drafts = envBoolDefault("TF_ERGO_ALLOC_SHARED_DRAFTS", false),
+             .plain_guard = envBoolDefault("TF_ERGO_PLAIN_GUARD", false),
+         },

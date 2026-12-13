@@ -1,0 +1,1700 @@
+diff --git a/zig/kernels/cuda/ergo/dspark.cu b/zig/kernels/cuda/ergo/dspark.cu
+index 09569b96..7cd49421 100644
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -1909,7 +1909,16 @@ extern "C" __global__ void __launch_bounds__(32) ergo_dspark_init_prev(
+ 
+ // DSpark confidence_head.proj: sigmoid(dot(w[0..H], h[s, k]) + dot(w[H..H+256], markov_w1[prev]) + bias).
+ // prev = (k == 0) ? (int32_t)in_tok[s] : out_drafts[s * bm + k - 1].
++// R25: Reuses acc_h in registers (0 extra h_bf16 loads!) to also compute:
++//   - k == 1: conf(h[1], X1)  -> out_sib_conf[0 * S + s]
++//   - k == 2: conf(h[2], X1B) -> out_sib_conf[1 * S + s] and conf(h[2], AX) -> out_sib_conf[2 * S + s]
+ // Grid: (S * bm, 1, 1), Block: 256.
++__device__ __forceinline__ float ds_sigmoid(float x) {
++    if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));
++    const float e = expf(x);
++    return e / (1.0f + e);
++}
++
+ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_confidence(
+     const __nv_bfloat16* __restrict__ h_bf16,     // [S * bm, H]
+     const __nv_bfloat16* __restrict__ markov_w1,  // [V, 256]
+@@ -1918,8 +1927,10 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_confidence(
+     const float* __restrict__ conf_w,             // [H + 256]
+     float conf_b,
+     float* __restrict__ out_conf,                 // [S * bm]
+-    const int32_t* __restrict__ alt_prev_tok,     // optional [S] (X1 for k==1)
+-    float* __restrict__ out_alt_conf,             // optional [S] (conf(h[1], X1))
++    const int32_t* __restrict__ prev_x1,          // optional [S] (X1 for k==1)
++    const int32_t* __restrict__ prev_x1b,         // optional [S] (X1B for k==2)
++    const int32_t* __restrict__ prev_ax,          // optional [S] (AX for k==2)
++    float* __restrict__ out_sib_conf,             // optional [3 * S]: {X1B, X1BC, AXB}
+     int S, int bm, int H) {
+     __shared__ float smem[8];
+     const int idx = blockIdx.x;
+@@ -1947,30 +1958,30 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_confidence(
+     const float acc = fmaf(bf2f(markov_w1[(size_t)prev * 256 + tid]), w_m, acc_h);
+ 
+     const float raw_logit = block_sum<256>(acc, smem) + conf_b;
+-    if (tid == 0) {
+-        float p;
+-        if (raw_logit >= 0.0f) {
+-            p = 1.0f / (1.0f + expf(-raw_logit));
+-        } else {
+-            const float e = expf(raw_logit);
+-            p = e / (1.0f + e);
+-        }
+-        out_conf[idx] = p;
+-    }
+-    if (k == 1 && alt_prev_tok != nullptr && out_alt_conf != nullptr) {
+-        __syncthreads();
+-        const int32_t ap = alt_prev_tok[s];
+-        const float acc_a = fmaf(bf2f(markov_w1[(size_t)ap * 256 + tid]), w_m, acc_h);
+-        const float raw_a = block_sum<256>(acc_a, smem) + conf_b;
+-        if (tid == 0) {
+-            float pa;
+-            if (raw_a >= 0.0f) {
+-                pa = 1.0f / (1.0f + expf(-raw_a));
+-            } else {
+-                const float e = expf(raw_a);
+-                pa = e / (1.0f + e);
++    if (tid == 0) out_conf[idx] = ds_sigmoid(raw_logit);
++
++    if (out_sib_conf != nullptr) {
++        if (k == 1 && prev_x1 != nullptr) {
++            __syncthreads();
++            const int32_t ap = prev_x1[s];
++            const float acc_a = fmaf(bf2f(markov_w1[(size_t)ap * 256 + tid]), w_m, acc_h);
++            const float raw_a = block_sum<256>(acc_a, smem) + conf_b;
++            if (tid == 0) out_sib_conf[0 * S + s] = ds_sigmoid(raw_a);
++        } else if (k == 2) {
++            if (prev_x1b != nullptr) {
++                __syncthreads();
++                const int32_t ap = prev_x1b[s];
++                const float acc_a = fmaf(bf2f(markov_w1[(size_t)ap * 256 + tid]), w_m, acc_h);
++                const float raw_a = block_sum<256>(acc_a, smem) + conf_b;
++                if (tid == 0) out_sib_conf[1 * S + s] = ds_sigmoid(raw_a);
++            }
++            if (prev_ax != nullptr) {
++                __syncthreads();
++                const int32_t ap = prev_ax[s];
++                const float acc_a = fmaf(bf2f(markov_w1[(size_t)ap * 256 + tid]), w_m, acc_h);
++                const float raw_a = block_sum<256>(acc_a, smem) + conf_b;
++                if (tid == 0) out_sib_conf[2 * S + s] = ds_sigmoid(raw_a);
+             }
+-            out_alt_conf[s] = pa;
+         }
+     }
+ }
+@@ -2440,7 +2451,8 @@ extern "C" __global__ void __launch_bounds__(64) ergo_dspark_reduce_row_stats_to
+     out_stats[r * 2 + 1] = -INFINITY;
+ }
+ 
+-// Exact shard-aware pruned local top-3 (k=0) / top-2 (k=1) Q8 DP4A Markov scan.
++// Exact shard-aware pruned local top-3 (k=0) / top-2 (k=1,2) Q8 DP4A Markov scan + online softmax (mq, zq).
++// Output stride 8: {v0, id0, v1, id1, v2, id2, mq, zq} -> 0 extra RoCE bytes, 0 extra DP4A ops!
+ // Grid: (MARKOV_PARTS=96, 1, 1), Block: 256. 0 B stack / 0 spills.
+ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_top3_q8_bf16(
+     const __nv_bfloat16* __restrict__ base_logits,
+@@ -2449,7 +2461,7 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_top3_
+     const int8_t* __restrict__ markov_w2_q8,
+     const float* __restrict__ markov_w2_sc,
+     const int32_t* __restrict__ prev_tok,
+-    float* __restrict__ part_top3,          // [S, nparts, 6]
++    float* __restrict__ part_top3,          // [S, nparts, 8]
+     float w2_norm0, float w2_norm1, float w2_norm2, float w2_norm3,
+     int rank, int world, int top_m,
+     int S, int bm, int k, int local_V, int vocab_lo) {
+@@ -2461,6 +2473,8 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_top3_
+     __shared__ float m_cut[MAXS];
+     __shared__ float sm_v[MAXS][8][3];
+     __shared__ int32_t sm_i[MAXS][8][3];
++    __shared__ float sm_mq[MAXS][8];
++    __shared__ float sm_zq[MAXS][8];
+     const int tid = threadIdx.x;
+     const int ns = S < MAXS ? S : MAXS;
+     const float w2_me = (rank == 0) ? w2_norm0 : (rank == 1) ? w2_norm1 : (rank == 2) ? w2_norm2 : w2_norm3;
+@@ -2521,19 +2535,20 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_top3_
+     const int lane = tid & 31;
+     const int sub = tid >> 4;
+     const int sl = tid & 15;
+-    int32_t mq[MAXS][4];
++    int32_t mq_reg[MAXS][4];
+     float msc[MAXS], rad[MAXS], cut[MAXS];
+-    float bv0[MAXS], bv1[MAXS], bv2[MAXS];
++    float bv0[MAXS], bv1[MAXS], bv2[MAXS], lse_m[MAXS], lse_z[MAXS];
+     int32_t bi0[MAXS], bi1[MAXS], bi2[MAXS];
+ #pragma unroll
+     for (int s = 0; s < MAXS; ++s) {
+         bv0[s] = bv1[s] = bv2[s] = -INFINITY;
++        lse_m[s] = -INFINITY; lse_z[s] = 0.0f;
+         bi0[s] = bi1[s] = bi2[s] = 0;
+         msc[s] = 0.0f; rad[s] = INFINITY; cut[s] = -INFINITY;
+         if (s < ns) {
+             msc[s] = m_emb_sc[s]; rad[s] = m_rad[s]; cut[s] = m_cut[s];
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) mq[s][j] = m_emb_q[s][sl * 4 + j];
++            for (int j = 0; j < 4; ++j) mq_reg[s][j] = m_emb_q[s][sl * 4 + j];
+         }
+     }
+ 
+@@ -2575,15 +2590,21 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_top3_
+                 if (((s_mask[s] >> bit) & 1u) == 0u) continue;
+                 const float bv = __shfl_sync(sub_mask, bvals[s], sub_base_lane + bit);
+                 int idot = 0;
+-                idot = __dp4a(w16.x, mq[s][0], idot);
+-                idot = __dp4a(w16.y, mq[s][1], idot);
+-                idot = __dp4a(w16.z, mq[s][2], idot);
+-                idot = __dp4a(w16.w, mq[s][3], idot);
++                idot = __dp4a(w16.x, mq_reg[s][0], idot);
++                idot = __dp4a(w16.y, mq_reg[s][1], idot);
++                idot = __dp4a(w16.z, mq_reg[s][2], idot);
++                idot = __dp4a(w16.w, mq_reg[s][3], idot);
+ #pragma unroll
+                 for (int o = 8; o > 0; o >>= 1) idot += __shfl_xor_sync(sub_mask, idot, o);
+                 if (sl == 0) {
+                     const float tot = bv + (float)idot * (msc[s] * wsc);
+                     ds_top3_ins(bv0[s], bi0[s], bv1[s], bi1[s], bv2[s], bi2[s], tot, v);
++                    if (tot > lse_m[s]) {
++                        lse_z[s] = (lse_m[s] > -1e20f) ? (lse_z[s] * __expf(lse_m[s] - tot) + 1.0f) : 1.0f;
++                        lse_m[s] = tot;
++                    } else if (tot > lse_m[s] - 14.0f) {
++                        lse_z[s] += __expf(tot - lse_m[s]);
++                    }
+                 }
+             }
+         }
+@@ -2597,19 +2618,25 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_top3_
+         int32_t i1 = (lane == 0 || lane == 16) ? bi1[s] : 0;
+         float v2 = (lane == 0 || lane == 16) ? bv2[s] : -INFINITY;
+         int32_t i2 = (lane == 0 || lane == 16) ? bi2[s] : 0;
++        float em = (lane == 0 || lane == 16) ? lse_m[s] : -INFINITY;
++        float ez = (lane == 0 || lane == 16) ? lse_z[s] : 0.0f;
+         const float ov0 = __shfl_xor_sync(0xffffffffu, v0, 16);
+         const int32_t oi0 = __shfl_xor_sync(0xffffffffu, i0, 16);
+         const float ov1 = __shfl_xor_sync(0xffffffffu, v1, 16);
+         const int32_t oi1 = __shfl_xor_sync(0xffffffffu, i1, 16);
+         const float ov2 = __shfl_xor_sync(0xffffffffu, v2, 16);
+         const int32_t oi2 = __shfl_xor_sync(0xffffffffu, i2, 16);
++        const float oem = __shfl_xor_sync(0xffffffffu, em, 16);
++        const float oez = __shfl_xor_sync(0xffffffffu, ez, 16);
+         if (lane == 0) {
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, ov0, oi0);
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, ov1, oi1);
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, ov2, oi2);
++            ds_merge_mz(em, ez, oem, oez);
+             sm_v[s][warp][0] = v0; sm_i[s][warp][0] = i0;
+             sm_v[s][warp][1] = v1; sm_i[s][warp][1] = i1;
+             sm_v[s][warp][2] = v2; sm_i[s][warp][2] = i2;
++            sm_mq[s][warp] = em; sm_zq[s][warp] = ez;
+         }
+     }
+     __syncthreads();
+@@ -2617,25 +2644,206 @@ extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_top3_
+         const int s = tid;
+         float v0 = sm_v[s][0][0], v1 = sm_v[s][0][1], v2 = sm_v[s][0][2];
+         int32_t i0 = sm_i[s][0][0], i1 = sm_i[s][0][1], i2 = sm_i[s][0][2];
++        float fm = sm_mq[s][0], fz = sm_zq[s][0];
+         for (int w = 1; w < 8; ++w) {
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, sm_v[s][w][0], sm_i[s][w][0]);
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, sm_v[s][w][1], sm_i[s][w][1]);
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, sm_v[s][w][2], sm_i[s][w][2]);
++            ds_merge_mz(fm, fz, sm_mq[s][w], sm_zq[s][w]);
+         }
+-        const int out_idx = (s * gridDim.x + blockIdx.x) * 6;
++        const int out_idx = (s * gridDim.x + blockIdx.x) * 8;
+         part_top3[out_idx + 0] = v0; part_top3[out_idx + 1] = __int_as_float(vocab_lo + i0);
+         part_top3[out_idx + 2] = v1; part_top3[out_idx + 3] = __int_as_float(vocab_lo + i1);
+         part_top3[out_idx + 4] = v2; part_top3[out_idx + 5] = __int_as_float(vocab_lo + i2);
++        part_top3[out_idx + 6] = fm; part_top3[out_idx + 7] = fz;
++    }
++}
++
++// R25: Single-pass dual-branch k=2 Markov argmax for BOTH prev_a (X1B -> X1BC) and prev_b (AX -> AXB).
++// Uses exact shard-aware shard_max_w2_norm[4] + all_row_top3 pruning AND 128-bit int4 SMEM loads (LDS.128)!
++// Reads base_logits[k=2] and markov_w2_q8 ONCE per active vocab token! Output layout: [2 * S, nparts, 2]
++// so indices 0..S-1 are X1BC and S..2*S-1 are AXB (directly consumed by 1 fused dsparkMarkovReducePick(2*S)!).
++// Grid: (MARKOV_PARTS=96, 1, 1), Block: 256. 0 B stack / 0 spills.
++extern "C" __global__ void __launch_bounds__(256) ergo_dspark_markov_local_argmax2_q8_bf16(
++    const __nv_bfloat16* __restrict__ base_logits,
++    const float* __restrict__ all_row_top3,       // [world, S * bm, 4]
++    const __nv_bfloat16* __restrict__ markov_w1,  // [V, 256]
++    const int8_t* __restrict__ markov_w2_q8,      // [local_V, 256]
++    const float* __restrict__ markov_w2_sc,       // [local_V]
++    const int32_t* __restrict__ prev_a,           // [S] (X1B)
++    const int32_t* __restrict__ prev_b,           // [S] (AX)
++    float* __restrict__ part_best2,               // [2 * S, nparts, 2]
++    float w2_norm0, float w2_norm1, float w2_norm2, float w2_norm3,
++    int rank, int world,
++    int S, int bm, int k, int local_V, int vocab_lo) {
++    constexpr int MAXQ = 8; // 2 branches * MAXS(4)
++    __shared__ float m_emb_f[MAXQ][256];
++    __shared__ __align__(16) int4 m_emb_q4[MAXQ][16];
++    __shared__ float m_emb_sc[MAXQ];
++    __shared__ float m_rad[MAXQ];
++    __shared__ float m_cut[MAXQ];
++    __shared__ float sm_val[MAXQ][8];
++    __shared__ int32_t sm_id[MAXQ][8];
++    const int tid = threadIdx.x;
++    const int ns = S < 4 ? S : 4;
++    const int nq = 2 * ns;
++    const float w2_me = (rank == 0) ? w2_norm0 : (rank == 1) ? w2_norm1 : (rank == 2) ? w2_norm2 : w2_norm3;
++
++    for (int q = 0; q < nq; ++q) {
++        const int s = (q < ns) ? q : (q - ns);
++        const int32_t pt = (q < ns) ? prev_a[s] : prev_b[s];
++        const float val = bf2f(markov_w1[(size_t)pt * 256 + tid]);
++        m_emb_f[q][tid] = val;
++        float am = fabsf(val);
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
++        if ((tid & 31) == 0) sm_val[q][tid >> 5] = am;
++    }
++    __syncthreads();
++    if (tid < nq) {
++        float am = sm_val[tid][0];
++#pragma unroll
++        for (int w = 1; w < 8; ++w) am = fmaxf(am, sm_val[tid][w]);
++        m_emb_sc[tid] = am > 0.0f ? (am / 127.0f) : 1.0f;
++    }
++    __syncthreads();
++    if (tid < 64) {
++        for (int q = 0; q < nq; ++q) {
++            const float inv = 1.0f / m_emb_sc[q];
++            int8_t qb[4];
++            float sq = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int qi = max(-127, min(127, __float2int_rn(m_emb_f[q][tid * 4 + j] * inv)));
++                qb[j] = (int8_t)qi;
++                sq += (float)(qi * qi);
++            }
++            reinterpret_cast<int32_t*>(&m_emb_q4[q][0])[tid] = *reinterpret_cast<const int32_t*>(qb);
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
++            if ((tid & 31) == 0) sm_val[q][tid >> 5] = sq;
++        }
++    }
++    __syncthreads();
++    if (tid < nq) {
++        const int s = (tid < ns) ? tid : (tid - ns);
++        const float q_norm = sqrtf(sm_val[tid][0] + sm_val[tid][1]) * m_emb_sc[tid];
++        const float rad_me = (w2_me > 0.0f) ? (q_norm * w2_me * 1.0001f + 1e-4f) : INFINITY;
++        m_rad[tid] = rad_me;
++        float l0 = -INFINITY;
++        for (int rk = 0; rk < world; ++rk) {
++            const float w2_rk = (rk == 0) ? w2_norm0 : (rk == 1) ? w2_norm1 : (rk == 2) ? w2_norm2 : w2_norm3;
++            const float r_rk = q_norm * w2_rk * 1.0001f + 1e-4f;
++            const int row_off = (rk * S * bm + s * bm + k) * 4;
++            l0 = fmaxf(l0, all_row_top3[row_off + 0] - r_rk);
++        }
++        m_cut[tid] = (rad_me < 1e20f && l0 > -1e20f) ? (l0 - rad_me - 1e-4f) : -INFINITY;
++    }
++    __syncthreads();
++
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int sub = tid >> 4;
++    const int sl = tid & 15;
++    float best_v[MAXQ];
++    int32_t best_i[MAXQ];
++#pragma unroll
++    for (int q = 0; q < MAXQ; ++q) { best_v[q] = -INFINITY; best_i[q] = 0; }
++
++    const uint32_t sub_mask = (sub & 1) ? 0xFFFF0000u : 0x0000FFFFu;
++    const int sub_base_lane = (sub & 1) * 16;
++    const int v_chunk_stride = gridDim.x * 16 * 16;
++    for (int v_base = (blockIdx.x * 16 + sub) * 16; v_base < local_V; v_base += v_chunk_stride) {
++        const int vc = v_base + sl;
++        uint32_t active_mask = 0u;
++        uint32_t q_mask[MAXQ];
++        float bvals[4];
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            bvals[s] = -INFINITY;
++            if (s < ns && vc < local_V) {
++                bvals[s] = bf2f(__ldg(base_logits + ((size_t)s * bm + k) * local_V + vc));
++            }
++        }
++#pragma unroll
++        for (int q = 0; q < MAXQ; ++q) {
++            q_mask[q] = 0u;
++            if (q >= nq) break;
++            const int s = (q < ns) ? q : (q - ns);
++            bool pass = false;
++            if (vc < local_V) {
++                const float cur_best = __shfl_sync(sub_mask, best_v[q], sub_base_lane);
++                const float thr = fmaxf(m_cut[q], cur_best - m_rad[q] - 1e-4f);
++                pass = (bvals[s] >= thr);
++            }
++            const uint32_t m32 = __ballot_sync(sub_mask, pass);
++            const uint32_t sm16 = (sub & 1) ? (m32 >> 16) : (m32 & 0xFFFFu);
++            q_mask[q] = sm16;
++            active_mask |= sm16;
++        }
++        while (active_mask) {
++            const int bit = __ffs(active_mask) - 1;
++            active_mask &= active_mask - 1u;
++            const int v = v_base + bit;
++            const int4 w16 = ld_l2_256_i4(reinterpret_cast<const int4*>(markov_w2_q8 + (size_t)v * 256) + sl);
++            const float wsc = (sl == 0) ? __ldg(markov_w2_sc + v) : 0.0f;
++#pragma unroll
++            for (int q = 0; q < MAXQ; ++q) {
++                if (q >= nq) break;
++                if (((q_mask[q] >> bit) & 1u) == 0u) continue;
++                const int s = (q < ns) ? q : (q - ns);
++                const float bv = __shfl_sync(sub_mask, bvals[s], sub_base_lane + bit);
++                const int4 mq4 = m_emb_q4[q][sl];
++                int idot = 0;
++                idot = __dp4a(w16.x, mq4.x, idot);
++                idot = __dp4a(w16.y, mq4.y, idot);
++                idot = __dp4a(w16.z, mq4.z, idot);
++                idot = __dp4a(w16.w, mq4.w, idot);
++#pragma unroll
++                for (int o = 8; o > 0; o >>= 1) idot += __shfl_xor_sync(sub_mask, idot, o);
++                if (sl == 0) {
++                    const float tot = bv + (float)idot * (m_emb_sc[q] * wsc);
++                    if (tot > best_v[q] || (tot == best_v[q] && v < best_i[q])) {
++                        best_v[q] = tot;
++                        best_i[q] = v;
++                    }
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int q = 0; q < MAXQ; ++q) {
++        if (q >= nq) break;
++        float bv = (lane == 0 || lane == 16) ? best_v[q] : -INFINITY;
++        int32_t bi = (lane == 0 || lane == 16) ? best_i[q] : 0;
++        const float ov = __shfl_xor_sync(0xffffffffu, bv, 16);
++        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, 16);
++        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++        if (lane == 0) { sm_val[q][warp] = bv; sm_id[q][warp] = bi; }
++    }
++    __syncthreads();
++    if (tid < nq) {
++        const int q = tid;
++        float bv = sm_val[q][0]; int32_t bi = sm_id[q][0];
++#pragma unroll
++        for (int w = 1; w < 8; ++w) {
++            if (sm_val[q][w] > bv || (sm_val[q][w] == bv && sm_id[q][w] < bi)) { bv = sm_val[q][w]; bi = sm_id[q][w]; }
++        }
++        const int out_idx = (q * gridDim.x + blockIdx.x) * 2;
++        part_best2[out_idx + 0] = bv;
++        part_best2[out_idx + 1] = __int_as_float(vocab_lo + bi);
+     }
+ }
+ 
+-// Reduce [S, nparts, 6] -> local_top3 [S, 8] (32 B/stream for RoCE gatherBytes). Grid: (S, 1, 1), Block: 128.
++// Reduce [S, nparts, 8] -> local_top3 [S, 8] (32 B/stream including mq, zq for RoCE gatherBytes fallback). Grid: (S, 1, 1), Block: 128.
+ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_markov_top3_reduce(
+     const float* __restrict__ part_top3,
+     float* __restrict__ local_top3,
+     int S, int nparts) {
+     __shared__ float sm_v[4][3];
+     __shared__ int32_t sm_i[4][3];
++    __shared__ float sm_mq[4];
++    __shared__ float sm_zq[4];
+     const int s = blockIdx.x;
+     if (s >= S) return;
+     const int tid = threadIdx.x;
+@@ -2643,11 +2851,13 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_markov_top3_reduce
+     const int lane = tid & 31;
+     float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY;
+     int32_t i0 = 0, i1 = 0, i2 = 0;
++    float em = -INFINITY, ez = 0.0f;
+     if (tid < nparts) {
+-        const float* p = part_top3 + (s * nparts + tid) * 6;
++        const float* p = part_top3 + (s * nparts + tid) * 8;
+         v0 = p[0]; i0 = __float_as_int(p[1]);
+         v1 = p[2]; i1 = __float_as_int(p[3]);
+         v2 = p[4]; i2 = __float_as_int(p[5]);
++        em = p[6]; ez = p[7];
+     }
+ #pragma unroll
+     for (int off = 16; off > 0; off >>= 1) {
+@@ -2657,35 +2867,41 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_markov_top3_reduce
+         const int32_t oi1 = __shfl_xor_sync(0xffffffffu, i1, off);
+         const float ov2 = __shfl_xor_sync(0xffffffffu, v2, off);
+         const int32_t oi2 = __shfl_xor_sync(0xffffffffu, i2, off);
++        const float oem = __shfl_xor_sync(0xffffffffu, em, off);
++        const float oez = __shfl_xor_sync(0xffffffffu, ez, off);
+         if ((lane & off) == 0) {
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, ov0, oi0);
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, ov1, oi1);
+             ds_top3_ins(v0, i0, v1, i1, v2, i2, ov2, oi2);
++            ds_merge_mz(em, ez, oem, oez);
+         }
+     }
+     if (lane == 0) {
+         sm_v[warp][0] = v0; sm_i[warp][0] = i0;
+         sm_v[warp][1] = v1; sm_i[warp][1] = i1;
+         sm_v[warp][2] = v2; sm_i[warp][2] = i2;
++        sm_mq[warp] = em; sm_zq[warp] = ez;
+     }
+     __syncthreads();
+     if (tid == 0) {
+         float fv0 = sm_v[0][0], fv1 = sm_v[0][1], fv2 = sm_v[0][2];
+         int32_t fi0 = sm_i[0][0], fi1 = sm_i[0][1], fi2 = sm_i[0][2];
++        float fm = sm_mq[0], fz = sm_zq[0];
+         for (int w = 1; w < 4; ++w) {
+             ds_top3_ins(fv0, fi0, fv1, fi1, fv2, fi2, sm_v[w][0], sm_i[w][0]);
+             ds_top3_ins(fv0, fi0, fv1, fi1, fv2, fi2, sm_v[w][1], sm_i[w][1]);
+             ds_top3_ins(fv0, fi0, fv1, fi1, fv2, fi2, sm_v[w][2], sm_i[w][2]);
++            ds_merge_mz(fm, fz, sm_mq[w], sm_zq[w]);
+         }
+         float* dst = local_top3 + s * 8;
+         dst[0] = fv0; dst[1] = __int_as_float(fi0);
+         dst[2] = fv1; dst[3] = __int_as_float(fi1);
+         dst[4] = fv2; dst[5] = __int_as_float(fi2);
+-        dst[6] = 0.0f; dst[7] = 0.0f;
++        dst[6] = fm;  dst[7] = fz;
+     }
+ }
+ 
+-// Merge gathered [world, S, 8] -> prev_tok[s], out_drafts[s*bm+k], and out_alts[(s*2+k)*4] = {id1, id2, v0-v1, v0-v2}.
++// Merge gathered [world, S, 8] -> prev_tok[s], out_drafts[s*bm+k], and out_alts[(s*3+k)*6] = {id1, id2, d1, d2, q_share1, q_share2}.
+ // Grid: (1, 1, 1), Block: 32.
+ extern "C" __global__ void __launch_bounds__(32) ergo_dspark_markov_top3_pick(
+     const float* __restrict__ all_top3,
+@@ -2698,23 +2914,34 @@ extern "C" __global__ void __launch_bounds__(32) ergo_dspark_markov_top3_pick(
+     if (s >= S) return;
+     float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY;
+     int32_t i0 = 0, i1 = 0, i2 = 0;
++    float fm = -INFINITY, fz = 0.0f;
+     for (int rk = 0; rk < world; ++rk) {
+         const float* rp = all_top3 + (rk * S + s) * 8;
+         ds_top3_ins(v0, i0, v1, i1, v2, i2, rp[0], __float_as_int(rp[1]));
+         ds_top3_ins(v0, i0, v1, i1, v2, i2, rp[2], __float_as_int(rp[3]));
+         ds_top3_ins(v0, i0, v1, i1, v2, i2, rp[4], __float_as_int(rp[5]));
++        ds_merge_mz(fm, fz, rp[6], rp[7]);
+     }
+     prev_tok[s] = i0;
+     out_drafts[s * bm + k] = i0;
+-    if (k < 2) {
+-        uint32_t* dst = out_alts + (s * 2 + k) * 4;
++    if (k < 3) {
++        uint32_t* dst = out_alts + (s * 3 + k) * 6;
+         const float d1 = (v1 > -1e20f) ? fmaxf(0.0f, v0 - v1) : 100.0f;
+         const float d2 = (v2 > -1e20f) ? fmaxf(0.0f, v0 - v2) : 100.0f;
++        const float log_z = (fz > 0.0f) ? (fm + logf(fz)) : v0;
++        const float q0 = expf(fminf(0.0f, v0 - log_z));
++        const float q1 = (v1 > -1e20f) ? expf(fminf(0.0f, v1 - log_z)) : 0.0f;
++        const float q2 = (v2 > -1e20f) ? expf(fminf(0.0f, v2 - log_z)) : 0.0f;
++        const float rem = fmaxf(1e-5f, 1.0f - q0);
++        const float qs1 = fminf(1.0f, q1 / rem);
++        const float qs2 = fminf(1.0f, q2 / rem);
+         dst[0] = (v1 > -1e20f) ? (uint32_t)i1 : 0xFFFFffffu;
+         dst[1] = (v2 > -1e20f) ? (uint32_t)i2 : 0xFFFFffffu;
+         dst[2] = __float_as_uint(d1);
+         dst[3] = __float_as_uint(d2);
+-        if (k == 0 && prev_alt != nullptr) {
++        dst[4] = __float_as_uint(qs1);
++        dst[5] = __float_as_uint(qs2);
++        if (prev_alt != nullptr) {
+             prev_alt[s] = (v1 > -1e20f) ? i1 : i0;
+         }
+     }
+diff --git a/zig/src/fabric/tp/roce_device.cuh b/zig/src/fabric/tp/roce_device.cuh
+index ab46c2db..e174d4ab 100644
+--- a/zig/src/fabric/tp/roce_device.cuh
++++ b/zig/src/fabric/tp/roce_device.cuh
+@@ -2169,6 +2169,195 @@ extern "C" __global__ void __launch_bounds__(128) tp_roce_multi_dspark_markov_re
+     roce_fused_epilogue_finish(a.base, s_bad, seq);
+ }
+ 
++// 4b. R25: Fused 1-CTA DSpark Top-3 + Online Softmax (mq, zq) local_reduce + inline RoCE allGather (32..128 B) + global pick.
++//     Replaces 3 launches (top3_reduce + gatherBytes + top3_pick) at k=0, 1, 2 -> deletes 6 launches & 3 unfused RoCE ops/draft!
++struct RoceDsparkTop3Args {
++    RoceArgs base;
++    const float *part_top3;
++    int32_t *prev_tok;
++    int32_t *out_drafts;
++    uint32_t *out_alts;
++    int32_t *prev_alt;
++    uint32_t S;
++    uint32_t bm;
++    uint32_t k;
++    uint32_t nparts;
++};
++
++__device__ __forceinline__ void roce_top3_ins(
++    float &v0, int32_t &i0, float &v1, int32_t &i1, float &v2, int32_t &i2, float v, int32_t id) {
++    if (v > v0 || (v == v0 && id < i0)) {
++        v2 = v1; i2 = i1;
++        v1 = v0; i1 = i0;
++        v0 = v;  i0 = id;
++    } else if (v > v1 || (v == v1 && id < i1)) {
++        v2 = v1; i2 = i1;
++        v1 = v;  i1 = id;
++    } else if (v > v2 || (v == v2 && id < i2)) {
++        v2 = v;  i2 = id;
++    }
++}
++
++__device__ __forceinline__ void roce_merge_mz(float &m, float &z, float om, float oz) {
++    if (oz <= 0.0f) return;
++    if (z <= 0.0f) { m = om; z = oz; return; }
++    if (om > m) {
++        z = z * expf(m - om) + oz;
++        m = om;
++    } else {
++        z += oz * expf(om - m);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128) tp_roce_multi_dspark_markov_top3_rp(RoceDsparkTop3Args a) {
++    __shared__ uint32_t s_head[2];
++    __shared__ uint32_t s_bad;
++    __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
++    __shared__ float sm_v[4][3];
++    __shared__ int32_t sm_i[4][3];
++    __shared__ float sm_mq[4];
++    __shared__ float sm_zq[4];
++    __shared__ float own_top[8][8];
++
++    const uint32_t tid = threadIdx.x;
++    const uint32_t warp = tid >> 5;
++    const uint32_t lane = tid & 31u;
++    if (tid == 0u) {
++        s_head[0] = ld_relaxed_gpu(a.base.state + kStatePoison);
++        s_head[1] = ld_relaxed_gpu(a.base.state + kStateEpoch) + 1u;
++        s_bad = 0u;
++    }
++    if (tid < static_cast<uint32_t>(kRoceMaxPeers * kRoceHcas)) {
++        s_done[tid] = 0u;
++    }
++    __syncthreads();
++    if (s_head[0] != 0u) return;
++    const uint32_t seq = s_head[1];
++    const uint64_t slot = seq & 1u;
++    const uint64_t padded = (a.base.nbytes + 15u) & ~uint64_t(15u);
++    if (padded > a.base.slot_bytes) {
++        if (tid == 0u) fail_record(a.base.state + kStatePoison, a.base.ctrl + kRoceFailed, seq, 0u, 0u, 3u, 0u);
++        return;
++    }
++
++    float *send_f = reinterpret_cast<float *>(a.base.send_slots + slot * a.base.slot_bytes);
++    for (uint32_t s = 0u; s < a.S; ++s) {
++        float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY;
++        int32_t i0 = 0, i1 = 0, i2 = 0;
++        float em = -INFINITY, ez = 0.0f;
++        if (tid < a.nparts) {
++            const float *p = a.part_top3 + (s * a.nparts + tid) * 8u;
++            v0 = p[0]; i0 = __float_as_int(p[1]);
++            v1 = p[2]; i1 = __float_as_int(p[3]);
++            v2 = p[4]; i2 = __float_as_int(p[5]);
++            em = p[6]; ez = p[7];
++        }
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            const float ov0 = __shfl_xor_sync(0xffffffffu, v0, off);
++            const int32_t oi0 = __shfl_xor_sync(0xffffffffu, i0, off);
++            const float ov1 = __shfl_xor_sync(0xffffffffu, v1, off);
++            const int32_t oi1 = __shfl_xor_sync(0xffffffffu, i1, off);
++            const float ov2 = __shfl_xor_sync(0xffffffffu, v2, off);
++            const int32_t oi2 = __shfl_xor_sync(0xffffffffu, i2, off);
++            const float oem = __shfl_xor_sync(0xffffffffu, em, off);
++            const float oez = __shfl_xor_sync(0xffffffffu, ez, off);
++            if ((lane & static_cast<uint32_t>(off)) == 0u) {
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, ov0, oi0);
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, ov1, oi1);
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, ov2, oi2);
++                roce_merge_mz(em, ez, oem, oez);
++            }
++        }
++        if (lane == 0u) {
++            sm_v[warp][0] = v0; sm_i[warp][0] = i0;
++            sm_v[warp][1] = v1; sm_i[warp][1] = i1;
++            sm_v[warp][2] = v2; sm_i[warp][2] = i2;
++            sm_mq[warp] = em; sm_zq[warp] = ez;
++        }
++        __syncthreads();
++        if (tid == 0u) {
++            float fv0 = sm_v[0][0], fv1 = sm_v[0][1], fv2 = sm_v[0][2];
++            int32_t fi0 = sm_i[0][0], fi1 = sm_i[0][1], fi2 = sm_i[0][2];
++            float fm = sm_mq[0], fz = sm_zq[0];
++#pragma unroll
++            for (int w = 1; w < 4; ++w) {
++                roce_top3_ins(fv0, fi0, fv1, fi1, fv2, fi2, sm_v[w][0], sm_i[w][0]);
++                roce_top3_ins(fv0, fi0, fv1, fi1, fv2, fi2, sm_v[w][1], sm_i[w][1]);
++                roce_top3_ins(fv0, fi0, fv1, fi1, fv2, fi2, sm_v[w][2], sm_i[w][2]);
++                roce_merge_mz(fm, fz, sm_mq[w], sm_zq[w]);
++            }
++            own_top[s][0] = fv0; own_top[s][1] = __int_as_float(fi0);
++            own_top[s][2] = fv1; own_top[s][3] = __int_as_float(fi1);
++            own_top[s][4] = fv2; own_top[s][5] = __int_as_float(fi2);
++            own_top[s][6] = fm;  own_top[s][7] = fz;
++            float *dst = send_f + s * 8u;
++            dst[0] = fv0; dst[1] = __int_as_float(fi0);
++            dst[2] = fv1; dst[3] = __int_as_float(fi1);
++            dst[4] = fv2; dst[5] = __int_as_float(fi2);
++            dst[6] = fm;  dst[7] = fz;
++        }
++        __syncthreads();
++    }
++
++    const bool fast = (a.base.opts & 1u) != 0u;
++    const uint32_t single_rail_bit = (padded <= roce_sr_limit(a.base) && (a.base.opts & 2u) != 0u && a.base.n_hca > 1u) ? 0x80000000u : 0u;
++    if (tid == 0u) {
++        if (!fast) fence_sc_sys();
++        st_relaxed_sys(a.base.ctrl + kRoceSlotBytes + slot, static_cast<uint32_t>(padded) | single_rail_bit);
++        st_release_sys(a.base.ctrl + kRoceSeq, seq);
++    }
++
++    roce_fused_wait(a.base, s_bad, s_done, seq, slot);
++
++    if (s_bad == 0u && tid < a.S) {
++        const uint32_t s = tid;
++        float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY;
++        int32_t i0 = 0, i1 = 0, i2 = 0;
++        float fm = -INFINITY, fz = 0.0f;
++        for (uint32_t rk = 0u; rk < 4u; ++rk) {
++            if (rk == a.base.rank) {
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, own_top[s][0], __float_as_int(own_top[s][1]));
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, own_top[s][2], __float_as_int(own_top[s][3]));
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, own_top[s][4], __float_as_int(own_top[s][5]));
++                roce_merge_mz(fm, fz, own_top[s][6], own_top[s][7]);
++            } else {
++                const uint8_t *ib = roce_inbox(a.base, rk, slot) + s * 32u;
++                const uint4 r0 = ld_relaxed_sys_v4(ib);
++                const uint4 r1 = ld_relaxed_sys_v4(ib + 16u);
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, __uint_as_float(r0.x), static_cast<int32_t>(r0.y));
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, __uint_as_float(r0.z), static_cast<int32_t>(r0.w));
++                roce_top3_ins(v0, i0, v1, i1, v2, i2, __uint_as_float(r1.x), static_cast<int32_t>(r1.y));
++                roce_merge_mz(fm, fz, __uint_as_float(r1.z), __uint_as_float(r1.w));
++            }
++        }
++        a.prev_tok[s] = i0;
++        a.out_drafts[s * a.bm + a.k] = i0;
++        if (a.k < 3u) {
++            uint32_t *dst = a.out_alts + (s * 3u + a.k) * 6u;
++            const float d1 = (v1 > -1e20f) ? fmaxf(0.0f, v0 - v1) : 100.0f;
++            const float d2 = (v2 > -1e20f) ? fmaxf(0.0f, v0 - v2) : 100.0f;
++            const float log_z = (fz > 0.0f) ? (fm + logf(fz)) : v0;
++            const float q0 = expf(fminf(0.0f, v0 - log_z));
++            const float q1 = (v1 > -1e20f) ? expf(fminf(0.0f, v1 - log_z)) : 0.0f;
++            const float q2 = (v2 > -1e20f) ? expf(fminf(0.0f, v2 - log_z)) : 0.0f;
++            const float rem = fmaxf(1e-5f, 1.0f - q0);
++            const float qs1 = fminf(1.0f, q1 / rem);
++            const float qs2 = fminf(1.0f, q2 / rem);
++            dst[0] = (v1 > -1e20f) ? static_cast<uint32_t>(i1) : 0xFFFFffffu;
++            dst[1] = (v2 > -1e20f) ? static_cast<uint32_t>(i2) : 0xFFFFffffu;
++            dst[2] = __float_as_uint(d1);
++            dst[3] = __float_as_uint(d2);
++            dst[4] = __float_as_uint(qs1);
++            dst[5] = __float_as_uint(qs2);
++            if (a.prev_alt != nullptr) {
++                a.prev_alt[s] = (v1 > -1e20f) ? i1 : i0;
++            }
++        }
++    }
++    roce_fused_epilogue_finish(a.base, s_bad, seq);
++}
++
+ // 5. Fused S-CTA DSpark sharded F32 anchor embedding + RoCE F32 allReduce + mask_emb fill (hidden in RTT!) + in_norm0 + prev_tok init.
+ //    Replaces 4 launches (f_embed + anc_allred + f_embed_block + f_init_prev) and eliminates anc_part/anc_recv DRAM traffic!
+ struct RoceDsparkAncArgs {
+diff --git a/zig/src/fabric/tp/roce_multi.zig b/zig/src/fabric/tp/roce_multi.zig
+index aa463c4d..dace650d 100644
+--- a/zig/src/fabric/tp/roce_multi.zig
++++ b/zig/src/fabric/tp/roce_multi.zig
+@@ -133,6 +133,19 @@ const RoceDsparkMarkovArgs = extern struct {
+     nparts: u32,
+ };
+ 
++const RoceDsparkTop3Args = extern struct {
++    base: RoceArgs,
++    part_top3: DevicePtr,
++    prev_tok: DevicePtr,
++    out_drafts: DevicePtr,
++    out_alts: DevicePtr,
++    prev_alt: DevicePtr,
++    S: u32,
++    bm: u32,
++    k: u32,
++    nparts: u32,
++};
++
+ const RoceDsparkAncArgs = extern struct {
+     base: RoceArgs,
+     in_tok: DevicePtr,
+@@ -250,6 +263,7 @@ pub const Roce = struct {
+     f_ergo_res_norm: ?cuda.Function = null,
+     f_ergo_moe_res_norm: ?cuda.Function = null,
+     f_dspark_markov_rp: ?cuda.Function = null,
++    f_dspark_markov_top3_rp: ?cuda.Function = null,
+     f_dspark_anc_embed: ?cuda.Function = null,
+     rs_opts: u32 = 0,
+     rs_capped: bool = false,
+@@ -971,6 +985,44 @@ pub const Roce = struct {
+         d.check(d.api.cuLaunchKernel(r.f_dspark_markov_rp.?.handle, 1, 1, 1, 128, 1, 1, 0, stream, &params, null), "cuLaunchKernel tp_roce_dspark_markov") catch return error.BackendFailed;
+     }
+ 
++    pub fn canFuseDsparkMarkovTop3(r: *const Roce, S: usize) bool {
++        return r.f_dspark_markov_top3_rp != null and S >= 1 and S <= 8 and r.canFuse(S * 32);
++    }
++
++    pub fn dsparkMarkovTop3ReducePick(
++        r: *Roce,
++        part_top3: DevicePtr,
++        prev_tok: DevicePtr,
++        out_drafts: DevicePtr,
++        out_alts: DevicePtr,
++        prev_alt: DevicePtr,
++        S: usize,
++        bm: usize,
++        k: usize,
++        nparts: usize,
++        stream: collective.Stream,
++    ) Error!void {
++        const nbytes = S * 32;
++        if (!r.canFuseDsparkMarkovTop3(S)) return error.Unsupported;
++        const d = r.d orelse return error.Unsupported;
++        var base = r.baseArgs(0, nbytes);
++        base.mode = @backingInt(Mode.gather);
++        var a: RoceDsparkTop3Args = .{
++            .base = base,
++            .part_top3 = part_top3,
++            .prev_tok = prev_tok,
++            .out_drafts = out_drafts,
++            .out_alts = out_alts,
++            .prev_alt = prev_alt,
++            .S = @intCast(S),
++            .bm = @intCast(bm),
++            .k = @intCast(k),
++            .nparts = @intCast(nparts),
++        };
++        var params = [1]?*anyopaque{@ptrCast(&a)};
++        d.check(d.api.cuLaunchKernel(r.f_dspark_markov_top3_rp.?.handle, 1, 1, 1, 128, 1, 1, 0, stream, &params, null), "cuLaunchKernel tp_roce_dspark_top3") catch return error.BackendFailed;
++    }
++
+     pub fn canFuseDsparkAnc(r: *const Roce, S: usize, hidden: usize) bool {
+         return r.f_dspark_anc_embed != null and S >= 1 and S <= 8 and r.canFuse(S * hidden * 4);
+     }
+diff --git a/zig/src/fabric/tp/roce_multi_device.zig b/zig/src/fabric/tp/roce_multi_device.zig
+index ef67f894..3346f004 100644
+--- a/zig/src/fabric/tp/roce_multi_device.zig
++++ b/zig/src/fabric/tp/roce_multi_device.zig
+@@ -31,6 +31,7 @@ pub fn open(r: anytype, d: *const cuda.Driver, image: []const u8) !bool {
+         r.f_ergo_res_norm = r.module.?.function("tp_roce_multi_ergo_res_norm") catch null;
+         r.f_ergo_moe_res_norm = r.module.?.function("tp_roce_multi_ergo_moe_res_norm") catch null;
+         r.f_dspark_markov_rp = r.module.?.function("tp_roce_multi_dspark_markov_reduce_pick") catch null;
++        r.f_dspark_markov_top3_rp = r.module.?.function("tp_roce_multi_dspark_markov_top3_rp") catch null;
+         r.f_dspark_anc_embed = r.module.?.function("tp_roce_multi_dspark_anc_embed") catch null;
+         r.fuse_abi = r.f_dspark_res_norm != null and r.f_ergo_res_norm_rot != null and r.f_ergo_res_norm != null;
+     } else |_| {
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 2973a847..50c40b04 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -143,6 +143,7 @@ pub const Drafter = struct {
+     f_reduce_row_stats: cuda.Function,
+     f_reduce_row_stats_top3: cuda.Function,
+     f_markov_argmax_q8_shared_bf16: cuda.Function,
++    f_markov_argmax2_q8_bf16: cuda.Function,
+     f_markov_top3_q8_bf16: cuda.Function,
+     f_markov_top3_reduce: cuda.Function,
+     f_markov_top3_pick: cuda.Function,
+@@ -280,6 +281,7 @@ pub const Drafter = struct {
+             .f_reduce_row_stats = undefined,
+             .f_reduce_row_stats_top3 = undefined,
+             .f_markov_argmax_q8_shared_bf16 = undefined,
++            .f_markov_argmax2_q8_bf16 = undefined,
+             .f_markov_top3_q8_bf16 = undefined,
+             .f_markov_top3_reduce = undefined,
+             .f_markov_top3_pick = undefined,
+@@ -320,6 +322,7 @@ pub const Drafter = struct {
+         dr.f_reduce_row_stats = try dr.mod.function("ergo_dspark_reduce_row_stats");
+         dr.f_reduce_row_stats_top3 = try dr.mod.function("ergo_dspark_reduce_row_stats_top3");
+         dr.f_markov_argmax_q8_shared_bf16 = try dr.mod.function("ergo_dspark_markov_local_argmax_q8_shared_bf16");
++        dr.f_markov_argmax2_q8_bf16 = try dr.mod.function("ergo_dspark_markov_local_argmax2_q8_bf16");
+         dr.f_markov_top3_q8_bf16 = try dr.mod.function("ergo_dspark_markov_local_top3_q8_bf16");
+         dr.f_markov_top3_reduce = try dr.mod.function("ergo_dspark_markov_top3_reduce");
+         dr.f_markov_top3_pick = try dr.mod.function("ergo_dspark_markov_top3_pick");
+@@ -1110,12 +1113,17 @@ pub const Drafter = struct {
+         const lm_head = if (dr.lm_head_q4.ptr != 0) dr.lm_head_q4 else m.w.lm_head;
+         try m.runDense(s, dr.h_bf16, lm_head, dr.base_logits, n, v.local_vocab, H, if (dr.markov_w2.is_q8) .bf16 else .f32);
+ 
+-        // 4. Exact Vanilla Markov sequential walk over k = 0..K-1 (streaming Q8 DP4A + BF16 base_logits + R24 exact top-3 at k=0, top-2 at k=1, and X1->X1B branch!)
++        // 4. Exact Vanilla Markov sequential walk over k = 0..K-1
++        //    R25: Exact top-3 (k=0) + top-2 (k=1,2) + online softmax (mq,zq) + fused RoCE top3_rp + single-pass dual-branch k=2 (X1BC & AXB), 0 B extra VRAM!
+         const use_top3_path = (rej_mode == 0) and dr.markov_w2.is_q8;
+-        const max_s_q: usize = @min(MAX_STREAMS, m.slots);
+-        const prev_alt_buf: u64 = dr.q_meta + max_s_q * 32;
+-        const out_x1b_buf: u64 = dr.q_meta + max_s_q * 48;
+-        const out_x1b_conf_buf: u64 = dr.q_meta + max_s_q * 64;
++        const part_top3_buf: u64 = dr.q_logits;
++        const part_best2_buf: u64 = dr.q_logits + 16384;
++        const alts_buf: u64 = dr.q_logits + 32768;
++        const prev_x1_buf: u64 = dr.q_logits + 33408;
++        const prev_ax_buf: u64 = dr.q_logits + 33472;
++        const out_x1b_buf: u64 = dr.q_logits + 33536;
++        const out_k2_sib_buf: u64 = dr.q_logits + 33600;
++        const out_sib_conf_buf: u64 = dr.q_logits + 33728;
+         const row_stats_buf: u64 = if (use_top3_path) (dr.part_bf16 + 4096) else dr.part_bf16;
+         if (use_top3_path) {
+             var rma: Args = .{};
+@@ -1164,8 +1172,9 @@ pub const Drafter = struct {
+             try cuda.launch.launch(dr.f_init_prev, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+         }
+         for (0..K) |k| {
+-            if (use_top3_path and k < 2) {
++            if (use_top3_path and k < 3) {
+                 const top_m: usize = if (k == 0) 3 else 2;
++                const prev_alt_dst: u64 = if (k == 0) prev_x1_buf else if (k == 1) prev_ax_buf else 0;
+                 {
+                     var a: Args = .{};
+                     a.add(dr.base_logits);
+@@ -1174,7 +1183,7 @@ pub const Drafter = struct {
+                     a.add(dr.markov_w2.ptr);
+                     a.add(dr.markov_w2.scale);
+                     a.add(dr.prev_tok);
+-                    a.add(dr.rej_part);
++                    a.add(part_top3_buf);
+                     a.add(dr.shard_max_w2_norm[0]);
+                     a.add(dr.shard_max_w2_norm[1]);
+                     a.add(dr.shard_max_w2_norm[2]);
+@@ -1189,34 +1198,40 @@ pub const Drafter = struct {
+                     a.add(ci(m.w.rank * v.local_vocab));
+                     try cuda.launch.launch(dr.f_markov_top3_q8_bf16, .{ .grid = .{ .x = u(MARKOV_PARTS), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                 }
+-                {
+-                    var a: Args = .{};
+-                    a.add(dr.rej_part);
+-                    a.add(dr.rej_local);
+-                    a.add(ci(S));
+-                    a.add(ci(MARKOV_PARTS));
+-                    try cuda.launch.launch(dr.f_markov_top3_reduce, .{ .grid = .{ .x = u(S), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+-                }
+-                if (world > 1) {
+-                    try m.gatherBytes(s, dr.rej_local, dr.rej_all, S * 32);
++                const can_fuse_top3 = world == 4 and m.roce_fuse and m.roce_fuse_dspark and
++                    (if (m.roce_multi) |rm| rm.canFuseDsparkMarkovTop3(S) else false);
++                if (can_fuse_top3) {
++                    try m.roce_multi.?.dsparkMarkovTop3ReducePick(part_top3_buf, dr.prev_tok, dr.out_drafts, alts_buf, prev_alt_dst, S, K, k, MARKOV_PARTS, s.handle);
+                 } else {
+-                    try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.rej_all, dr.rej_local, S * 32, s.handle), "dspark top3 self");
+-                }
+-                {
+-                    var a: Args = .{};
+-                    a.add(dr.rej_all);
+-                    a.add(dr.prev_tok);
+-                    a.add(dr.out_drafts);
+-                    a.add(dr.q_meta);
+-                    a.add(prev_alt_buf);
+-                    a.add(ci(S));
+-                    a.add(ci(K));
+-                    a.add(ci(k));
+-                    a.add(ci(world));
+-                    try cuda.launch.launch(dr.f_markov_top3_pick, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                    {
++                        var a: Args = .{};
++                        a.add(part_top3_buf);
++                        a.add(dr.rej_local);
++                        a.add(ci(S));
++                        a.add(ci(MARKOV_PARTS));
++                        try cuda.launch.launch(dr.f_markov_top3_reduce, .{ .grid = .{ .x = u(S), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++                    if (world > 1) {
++                        try m.gatherBytes(s, dr.rej_local, dr.rej_all, S * 32);
++                    } else {
++                        try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.rej_all, dr.rej_local, S * 32, s.handle), "dspark top3 self");
++                    }
++                    {
++                        var a: Args = .{};
++                        a.add(dr.rej_all);
++                        a.add(dr.prev_tok);
++                        a.add(dr.out_drafts);
++                        a.add(alts_buf);
++                        a.add(prev_alt_dst);
++                        a.add(ci(S));
++                        a.add(ci(K));
++                        a.add(ci(k));
++                        a.add(ci(world));
++                        try cuda.launch.launch(dr.f_markov_top3_pick, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                    }
+                 }
+                 if (k == 1) {
+-                    // R24: 2-token sibling branch X1 -> X1B (reuses L2-hot base_logits[k=1] + markov_w2, ~0.04ms, 0 B extra VRAM!)
++                    // R24/R25: 2-token sibling branch X1 -> X1B (L2-hot base_logits[k=1] + markov_w2, ~0.04ms, 0 B extra VRAM!)
+                     {
+                         var a: Args = .{};
+                         a.add(dr.base_logits);
+@@ -1225,7 +1240,7 @@ pub const Drafter = struct {
+                         a.add(dr.markov_w1);
+                         a.add(dr.markov_w2.ptr);
+                         a.add(dr.markov_w2.scale);
+-                        a.add(prev_alt_buf);
++                        a.add(prev_x1_buf);
+                         a.add(dr.part_best);
+                         a.add(dr.markov_max_w2_norm);
+                         a.add(ci(S));
+@@ -1265,6 +1280,64 @@ pub const Drafter = struct {
+                             try cuda.launch.launch(dr.f_markov_pick, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                         }
+                     }
++                } else if (k == 2 and S <= 4) {
++                    // R25: Single-pass dual-branch k=2 Markov argmax for BOTH X1B -> X1BC and AX -> AXB + 1 fused RoCE gather!
++                    {
++                        var a: Args = .{};
++                        a.add(dr.base_logits);
++                        a.add(dr.recv_bf16);
++                        a.add(dr.markov_w1);
++                        a.add(dr.markov_w2.ptr);
++                        a.add(dr.markov_w2.scale);
++                        a.add(out_x1b_buf);
++                        a.add(prev_ax_buf);
++                        a.add(part_best2_buf);
++                        a.add(dr.shard_max_w2_norm[0]);
++                        a.add(dr.shard_max_w2_norm[1]);
++                        a.add(dr.shard_max_w2_norm[2]);
++                        a.add(dr.shard_max_w2_norm[3]);
++                        a.add(ci(m.w.rank));
++                        a.add(ci(world));
++                        a.add(ci(S));
++                        a.add(ci(K));
++                        a.add(ci(2));
++                        a.add(ci(v.local_vocab));
++                        a.add(ci(m.w.rank * v.local_vocab));
++                        try cuda.launch.launch(dr.f_markov_argmax2_q8_bf16, .{ .grid = .{ .x = u(MARKOV_PARTS), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    }
++                    const S2 = 2 * S;
++                    const can_fuse_k2 = world == 4 and m.roce_fuse and m.roce_fuse_dspark and
++                        (if (m.roce_multi) |rm| rm.canFuseDsparkMarkov(S2) else false);
++                    if (can_fuse_k2) {
++                        try m.roce_multi.?.dsparkMarkovReducePick(part_best2_buf, out_k2_sib_buf, out_k2_sib_buf, S2, 1, 0, MARKOV_PARTS, s.handle);
++                    } else {
++                        const loc2_buf: u64 = dr.q_logits + 34048;
++                        const all2_buf: u64 = dr.q_logits + 34304;
++                        {
++                            var a: Args = .{};
++                            a.add(part_best2_buf);
++                            a.add(loc2_buf);
++                            a.add(ci(S2));
++                            a.add(ci(MARKOV_PARTS));
++                            try cuda.launch.launch(dr.f_markov_reduce, .{ .grid = .{ .x = u(S2), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                        }
++                        if (world == 1) {
++                            try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(all2_buf, loc2_buf, S2 * 4 * 4, s.handle), "dspark k2sib self");
++                        } else {
++                            try m.comm.?.allGather(loc2_buf, all2_buf, S2 * 4, .f32, s.handle);
++                        }
++                        {
++                            var a: Args = .{};
++                            a.add(all2_buf);
++                            a.add(out_k2_sib_buf);
++                            a.add(out_k2_sib_buf);
++                            a.add(ci(S2));
++                            a.add(ci(1));
++                            a.add(ci(0));
++                            a.add(ci(world));
++                            try cuda.launch.launch(dr.f_markov_pick, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                        }
++                    }
+                 }
+                 continue;
+             }
+@@ -1387,8 +1460,10 @@ pub const Drafter = struct {
+             a.add(dr.conf_w);
+             a.add(dr.conf_bias);
+             a.add(dr.out_conf);
+-            a.add(if (use_top3_path) prev_alt_buf else @as(u64, 0));
+-            a.add(if (use_top3_path) out_x1b_conf_buf else @as(u64, 0));
++            a.add(if (use_top3_path) prev_x1_buf else @as(u64, 0));
++            a.add(if (use_top3_path and S <= 4) out_x1b_buf else @as(u64, 0));
++            a.add(if (use_top3_path and S <= 4) prev_ax_buf else @as(u64, 0));
++            a.add(if (use_top3_path) out_sib_conf_buf else @as(u64, 0));
+             a.add(ci(S));
+             a.add(ci(K));
+             a.add(ci(H));
+@@ -1401,6 +1476,17 @@ pub const Drafter = struct {
+         id2: u32 = 0xFFFF_FFFF,
+         d1: f32 = 100.0,
+         d2: f32 = 100.0,
++        q_share1: f32 = 0.0,
++        q_share2: f32 = 0.0,
++    };
++
++    pub const SibExtra = struct {
++        x1b: i32 = -1,
++        x1bc: i32 = -1,
++        axb: i32 = -1,
++        x1b_conf: f32 = 0.5,
++        x1bc_conf: f32 = 0.5,
++        axb_conf: f32 = 0.5,
+     };
+ 
+     const DraftStage = extern struct {
+@@ -1412,9 +1498,10 @@ pub const Drafter = struct {
+         rs: [MAX_STREAMS * DRAFT_BLOCK]i32,
+         out_tok: [MAX_STREAMS * DRAFTS]i32,
+         out_conf: [MAX_STREAMS * DRAFTS]f32,
+-        out_alts: [MAX_STREAMS * 2]AltStep,
++        out_alts: [MAX_STREAMS * 3]AltStep,
+         out_x1b: [MAX_STREAMS]i32,
+-        out_x1b_conf: [MAX_STREAMS]f32,
++        out_k2_sib: [MAX_STREAMS * 2]i32,
++        out_sib_conf: [MAX_STREAMS * 3]f32,
+     };
+ 
+     pub fn draftAsync(dr: *Drafter, s: Stream, tokens: []const i64, pos0: []const u32, slots: []const u32, smeta: ?[]const SampleMeta, block_k: usize, want_out: bool, want_conf: bool) !usize {
+@@ -1493,11 +1580,13 @@ pub const Drafter = struct {
+         if (want_out) {
+             try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_tok, dr.out_drafts, S * K * 4, s.handle), "dspark out");
+             if (rm == 0 and dr.markov_w2.is_q8) {
+-                const max_s_q: usize = @min(MAX_STREAMS, dr.m.slots);
+-                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_alts, dr.q_meta, S * 2 * @sizeOf(AltStep), s.handle), "dspark alts");
+-                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_x1b, dr.q_meta + max_s_q * 48, S * 4, s.handle), "dspark x1b");
++                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_alts, dr.q_logits + 32768, S * 3 * @sizeOf(AltStep), s.handle), "dspark alts");
++                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_x1b, dr.q_logits + 33536, S * 4, s.handle), "dspark x1b");
++                if (S <= 4 and K >= 3) {
++                    try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_k2_sib, dr.q_logits + 33600, 2 * S * 4, s.handle), "dspark k2sib");
++                }
+                 if (dr.has_conf) {
+-                    try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_x1b_conf, dr.q_meta + max_s_q * 64, S * 4, s.handle), "dspark x1b conf");
++                    try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_sib_conf, dr.q_logits + 33728, 3 * S * 4, s.handle), "dspark sibconf");
+                 }
+             }
+         }
+@@ -1510,7 +1599,7 @@ pub const Drafter = struct {
+         return K;
+     }
+ 
+-    pub fn finishDraft(dr: *Drafter, s: Stream, S: usize, K: usize, out: []i32, out_conf: []f32, out_alts: ?[]AltStep, out_x1b: ?[]i32, out_x1b_conf: ?[]f32) !void {
++    pub fn finishDraft(dr: *Drafter, s: Stream, S: usize, K: usize, out: []i32, out_conf: []f32, out_alts: ?[]AltStep, out_sib: ?[]SibExtra) !void {
+         const st: *DraftStage = if (dr.h_stage) |hp| blk: {
+             const arr: [*]DraftStage = @ptrCast(@alignCast(hp));
+             break :blk &arr[dr.last_stage_idx];
+@@ -1525,16 +1614,18 @@ pub const Drafter = struct {
+             }
+         }
+         if (out_alts) |oa| {
+-            @memcpy(oa[0 .. S * 2], st.out_alts[0 .. S * 2]);
++            @memcpy(oa[0 .. S * 3], st.out_alts[0 .. S * 3]);
+         }
+-        if (out_x1b) |ox| {
+-            @memcpy(ox[0..S], st.out_x1b[0..S]);
+-        }
+-        if (out_x1b_conf) |oxc| {
+-            if (dr.has_conf) {
+-                @memcpy(oxc[0..S], st.out_x1b_conf[0..S]);
+-            } else {
+-                @memset(oxc[0..S], 0.5);
++        if (out_sib) |os| {
++            for (0..S) |i| {
++                os[i] = .{
++                    .x1b = st.out_x1b[i],
++                    .x1bc = if (S <= 4 and K >= 3) st.out_k2_sib[i] else -1,
++                    .axb = if (S <= 4 and K >= 3) st.out_k2_sib[S + i] else -1,
++                    .x1b_conf = if (dr.has_conf) st.out_sib_conf[i] else 0.5,
++                    .x1bc_conf = if (dr.has_conf and S <= 4 and K >= 3) st.out_sib_conf[S + i] else 0.5,
++                    .axb_conf = if (dr.has_conf and S <= 4 and K >= 3) st.out_sib_conf[2 * S + i] else 0.5,
++                };
+             }
+         }
+     }
+@@ -1543,7 +1634,7 @@ pub const Drafter = struct {
+         const S = tokens.len;
+         const K = try dr.draftAsync(s, tokens, pos0, slots, smeta, block_k, out.len > 0, out_conf.len > 0);
+         if (out.len > 0 or out_conf.len > 0) {
+-            try dr.finishDraft(s, S, K, out, out_conf, null, null, null);
++            try dr.finishDraft(s, S, K, out, out_conf, null, null);
+         }
+     }
+ 
+diff --git a/zig/src/families/ergo/engine.zig b/zig/src/families/ergo/engine.zig
+index c13769dd..9ef7df62 100644
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -360,15 +360,15 @@ pub const Engine = struct {
+         return try dr.draftAsync(e.s, tokens, pos0, slots, if (any_coupled) smeta else null, K, want_out, want_conf);
+     }
+ 
+-    pub fn finishDraft(e: *Engine, S: usize, K: usize, out: []i32, out_conf: []f32, out_alts: ?[]dspark.Drafter.AltStep, out_x1b: ?[]i32, out_x1b_conf: ?[]f32) !void {
++    pub fn finishDraft(e: *Engine, S: usize, K: usize, out: []i32, out_conf: []f32, out_alts: ?[]dspark.Drafter.AltStep, out_sib: ?[]dspark.Drafter.SibExtra) !void {
+         const dr = e.dr orelse return error.NoDraftHead;
+-        try dr.finishDraft(e.s, S, K, out, out_conf, out_alts, out_x1b, out_x1b_conf);
++        try dr.finishDraft(e.s, S, K, out, out_conf, out_alts, out_sib);
+     }
+ 
+     pub fn draft(e: *Engine, tokens: []const i64, pos0: []const u32, slots: []const u32, smeta: ?[]const dspark.SampleMeta, block_k: usize, out: []i32, out_conf: []f32) !void {
+         const K = try e.draftAsync(tokens, pos0, slots, smeta, block_k, out.len > 0, out_conf.len > 0, &.{});
+         if (out.len > 0 or out_conf.len > 0) {
+-            try e.finishDraft(tokens.len, K, out, out_conf, null, null, null);
++            try e.finishDraft(tokens.len, K, out, out_conf, null, null);
+         }
+     }
+ 
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 124fc909..e3249a63 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -65,9 +65,13 @@ const Lane = struct {
+     first_handle: u64 = 0,
+     held: [dspark.DRAFTS]u32 = @splat(0),
+     held_conf: [dspark.DRAFTS]f32 = @splat(0.5),
+-    held_alts: [2]dspark.Drafter.AltStep = @splat(.{}),
++    held_alts: [3]dspark.Drafter.AltStep = @splat(.{}),
+     held_x1b: u32 = 0xFFFF_FFFF,
+     held_x1b_conf: f32 = 0.5,
++    held_x1bc: u32 = 0xFFFF_FFFF,
++    held_x1bc_conf: f32 = 0.5,
++    held_axb: u32 = 0xFFFF_FFFF,
++    held_axb_conf: f32 = 0.5,
+     nheld: u32 = 0,
+     tree_toks: [dspark.DRAFTS]u32 = @splat(0),
+     tree_parents: [dspark.DRAFTS]i32 = @splat(-1),
+@@ -135,23 +139,36 @@ pub const Lanes = struct {
+     dspark_rej_beta: f32 = 1.0,
+     dspark_rej_cut: f32 = 10.0,
+     dspark_rej_conf: f32 = 1.0,
+-    // R24: Fixed-width dynamic tree verification (lone vs shared calibrated reach + optional telemetry)
++    // R24/R25: Fixed-width dynamic tree verification (3-level branches + calibrated online softmax-share pricing + C=1/C=2/C>=3 + long-ctx)
+     tree_enable: bool = true,
+     tree_alpha: f32 = 0.58,
+     tree_beta: f32 = 0.85,
+     tree_beta2: f32 = 0.50,
+-    tree_cap: f32 = 0.70,
++    tree_cap: f32 = 0.72,
+     tree_alpha_sh: f32 = 0.70,
+     tree_beta_sh: f32 = 0.75,
+-    tree_cap_sh: f32 = 0.55,
++    tree_cap_sh: f32 = 0.56,
++    tree_alpha_c4: f32 = 0.75,
++    tree_beta_c4: f32 = 0.72,
++    tree_cap_c4: f32 = 0.46,
++    tree_long_boost: f32 = 1.12,
++    tree_q_blend: f32 = 1.00,
++    tree_q_gamma: f32 = 0.70,
++    tree_q_gamma_sh: f32 = 0.65,
++    tree_q_pow: f32 = 1.00,
+     tree_x2: bool = false,
+     tree_ax: bool = true,
+     tree_x1b: bool = true,
++    tree_x1bc: bool = true,
++    tree_axb: bool = true,
++    tree_abx: bool = true,
+     tree_x1b_scale: f32 = 1.0,
+     tree_x1b_scale_sh: f32 = 0.95,
+-    tree_max_sib: u32 = 3,
++    tree_x1bc_scale: f32 = 1.12,
++    tree_axb_scale: f32 = 0.95,
++    tree_max_sib: u32 = 6,
+     r24_log: bool = false,
+-    // Hardware GPU-idle gap stats (ev_vdone -> ev_dstart) & shadow hit counters
++    // R25 telemetry counters
+     gap_sum_ms: f64 = 0.0,
+     gap_cnt: u64 = 0,
+     gap_c1_sum: f64 = 0.0,
+@@ -165,9 +182,18 @@ pub const Lanes = struct {
+     sh_hit_ab: u64 = 0,
+     sh_hit_ax: u64 = 0,
+     sh_hit_abc: u64 = 0,
++    sh_hit_abx: u64 = 0,
+     sh_x1_ver: u64 = 0,
+     sh_hit_x1b: u64 = 0,
+     sh_x1b_pred: f64 = 0.0,
++    sh_x1b_ver: u64 = 0,
++    sh_hit_x1bc: u64 = 0,
++    sh_x1bc_pred: f64 = 0.0,
++    sh_ax_ver: u64 = 0,
++    sh_hit_axb: u64 = 0,
++    sh_axb_pred: f64 = 0.0,
++    sh_qs_n: [4]u64 = @splat(0),
++    sh_qs_hit: [4]u64 = @splat(0),
+     sh_tree_rounds: u64 = 0,
+     sh_tree_sib_hits: u64 = 0,
+     sh_rows_sum: u64 = 0,
+@@ -285,6 +311,13 @@ pub const Lanes = struct {
+             ms[i] = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e6;
+         }
+         std.mem.sort(f64, ms[0..n], {}, std.sort.asc(f64));
++        // Trimmed mean of middle samples eliminates single-draw EP=4 routing spikes (e.g. w4 +3.5ms / sh2 +5ms)!
++        if (n >= 7) {
++            const trim = n / 4;
++            var sum: f64 = 0.0;
++            for (trim..n - trim) |i| sum += ms[i];
++            return sum / @as(f64, @floatFromInt(n - 2 * trim));
++        }
+         return ms[n / 2];
+     }
+ 
+@@ -368,10 +401,16 @@ pub const Lanes = struct {
+             try l.e.forwardGreedy(rows[0..ww]);
+         }
+ 
+-        // Interleaved paired blocks (1,2,2,1 and 2,3,3,2) with common seeded prefixes eliminate clock-drift skew on w1/w2/w3!
+-        var paired_ms = [3]f64{ 0.0, 0.0, 0.0 };
++        // R25: Interleaved paired blocks across w1..w5 (1<->2, 2<->3, 3<->4, 4<->5) with n_pairs=4
++        // eliminates boot-to-boot w4/w5 routing variance (+3.5ms spikes) that distorted allocator cutoffs!
++        var paired_ms = [5]f64{ 0.0, 0.0, 0.0, 0.0, 0.0 };
+         {
+-            const n_pairs: usize = 3;
++            const n_pairs: usize = 4;
++            for ([_]usize{ 4, 5 }) |ww| {
++                if (ww > max_window or ww > fwd.MAX_DECODE_ROWS) continue;
++                for (0..ww) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 1000 + @as(i64, @intCast(j)) };
++                try l.e.forwardGreedy(rows[0..ww]);
++            }
+             var s1: [n_pairs * 2]f64 = undefined;
+             var d12: [n_pairs * 2]f64 = undefined;
+             for (0..n_pairs) |p| {
+@@ -399,41 +438,44 @@ pub const Lanes = struct {
+             }
+             std.mem.sort(f64, &s1, {}, std.sort.asc(f64));
+             std.mem.sort(f64, &d12, {}, std.sort.asc(f64));
+-            paired_ms[0] = 0.5 * (s1[n_pairs - 1] + s1[n_pairs]);
+-            const med_d12 = @max(0.0, 0.5 * (d12[n_pairs - 1] + d12[n_pairs]));
++            paired_ms[0] = 0.25 * (s1[2] + s1[3] + s1[4] + s1[5]);
++            const med_d12 = @max(0.0, 0.25 * (d12[2] + d12[3] + d12[4] + d12[5]));
+             paired_ms[1] = paired_ms[0] + med_d12;
+ 
+-            var d23: [n_pairs * 2]f64 = undefined;
+-            for (0..n_pairs) |p| {
+-                const base = if (l.cal_coherent and l.cal_seq_ready) rng.random().uintLessThan(usize, l.cal_seq.len) else 0;
+-                for (0..3) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = if (l.cal_coherent and l.cal_seq_ready) l.cal_seq[(base + j) % l.cal_seq.len] else @intCast(1000 + rng.random().uintLessThan(usize, V - 2000)) };
+-                const t2a = std.Io.Clock.awake.now(io).toNanoseconds();
+-                try l.e.forwardGreedy(rows[0..2]);
+-                const m2a = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t2a)) / 1e6;
+-                const t3a = std.Io.Clock.awake.now(io).toNanoseconds();
+-                try l.e.forwardGreedy(rows[0..3]);
+-                const m3a = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t3a)) / 1e6;
+-                const t3b = std.Io.Clock.awake.now(io).toNanoseconds();
+-                try l.e.forwardGreedy(rows[0..3]);
+-                const m3b = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t3b)) / 1e6;
+-                const t2b = std.Io.Clock.awake.now(io).toNanoseconds();
+-                try l.e.forwardGreedy(rows[0..2]);
+-                const m2b = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t2b)) / 1e6;
+-                d23[2 * p + 0] = m3a - m2a;
+-                d23[2 * p + 1] = m3b - m2b;
++            for ([_]usize{ 2, 3, 4 }) |lo_w| {
++                const hi_w = lo_w + 1;
++                var dd: [n_pairs * 2]f64 = undefined;
++                for (0..n_pairs) |p| {
++                    const base = if (l.cal_coherent and l.cal_seq_ready) rng.random().uintLessThan(usize, l.cal_seq.len) else 0;
++                    for (0..hi_w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = if (l.cal_coherent and l.cal_seq_ready) l.cal_seq[(base + j) % l.cal_seq.len] else @intCast(1000 + rng.random().uintLessThan(usize, V - 2000)) };
++                    const tla = std.Io.Clock.awake.now(io).toNanoseconds();
++                    try l.e.forwardGreedy(rows[0..lo_w]);
++                    const mla = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - tla)) / 1e6;
++                    const tha = std.Io.Clock.awake.now(io).toNanoseconds();
++                    try l.e.forwardGreedy(rows[0..hi_w]);
++                    const mha = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - tha)) / 1e6;
++                    const thb = std.Io.Clock.awake.now(io).toNanoseconds();
++                    try l.e.forwardGreedy(rows[0..hi_w]);
++                    const mhb = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - thb)) / 1e6;
++                    const tlb = std.Io.Clock.awake.now(io).toNanoseconds();
++                    try l.e.forwardGreedy(rows[0..lo_w]);
++                    const mlb = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - tlb)) / 1e6;
++                    dd[2 * p + 0] = mha - mla;
++                    dd[2 * p + 1] = mhb - mlb;
++                }
++                std.mem.sort(f64, &dd, {}, std.sort.asc(f64));
++                const med_d = @max(0.0, 0.25 * (dd[2] + dd[3] + dd[4] + dd[5]));
++                paired_ms[hi_w - 1] = paired_ms[lo_w - 1] + med_d;
+             }
+-            std.mem.sort(f64, &d23, {}, std.sort.asc(f64));
+-            const med_d23 = @max(0.0, 0.5 * (d23[n_pairs - 1] + d23[n_pairs]));
+-            paired_ms[2] = paired_ms[1] + med_d23;
+         }
+ 
+         l.ncosts = 0;
+         var prev_ms: f64 = 0.0;
+         for (win_widths) |w| {
+             if (w > max_window or w > fwd.MAX_DECODE_ROWS) continue;
+-            const measured = if (w <= 3) paired_ms[w - 1] else blk: {
++            const measured = if (w <= 5) paired_ms[w - 1] else blk: {
+                 for (0..w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 0 };
+-                const reps: usize = if (w <= dspark.BLOCK) 7 else 5;
++                const reps: usize = if (w <= dspark.BLOCK) 9 else 7;
+                 break :blk try l.timeForward(io, rows[0..w], 2, reps, &rng, V);
+             };
+             const ms = @max(prev_ms, measured);
+@@ -640,7 +682,7 @@ pub const Lanes = struct {
+                     idx += 1;
+                 }
+             }
+-            const measured = try l.timeForward(io, rows[0..n], 2, 5, &rng, V);
++            const measured = try l.timeForward(io, rows[0..n], 2, 9, &rng, V);
+             const ms = @max(prev_sh * 0.98, measured);
+             prev_sh = ms;
+             l.shared[l.nshared] = .{ .width = @intCast(n), .ms = ms };
+@@ -777,10 +819,9 @@ pub const Lanes = struct {
+         const K = l.draft_batch_k;
+         var out: [dspark.MAX_STREAMS * dspark.DRAFTS]i32 = undefined;
+         var out_conf: [dspark.MAX_STREAMS * dspark.DRAFTS]f32 = undefined;
+-        var out_alts: [dspark.MAX_STREAMS * 2]dspark.Drafter.AltStep = undefined;
+-        var out_x1b: [dspark.MAX_STREAMS]i32 = undefined;
+-        var out_x1b_conf: [dspark.MAX_STREAMS]f32 = undefined;
+-        try l.e.finishDraft(n, K, out[0 .. n * K], out_conf[0 .. n * K], out_alts[0 .. n * 2], out_x1b[0..n], out_x1b_conf[0..n]);
++        var out_alts: [dspark.MAX_STREAMS * 3]dspark.Drafter.AltStep = undefined;
++        var out_sib: [dspark.MAX_STREAMS]dspark.Drafter.SibExtra = undefined;
++        try l.e.finishDraft(n, K, out[0 .. n * K], out_conf[0 .. n * K], out_alts[0 .. n * 3], out_sib[0..n]);
+         if (l.e.model.ev_vdone_valid) {
+             l.e.model.ev_vdone_valid = false;
+             if (l.r24_log) {
+@@ -805,10 +846,15 @@ pub const Lanes = struct {
+                 lane.held[j] = @intCast(out[i * K + j]);
+                 lane.held_conf[j] = out_conf[i * K + j];
+             }
+-            lane.held_alts[0] = out_alts[i * 2 + 0];
+-            lane.held_alts[1] = out_alts[i * 2 + 1];
+-            lane.held_x1b = if (out_x1b[i] >= 0) @intCast(out_x1b[i]) else 0xFFFF_FFFF;
+-            lane.held_x1b_conf = out_x1b_conf[i];
++            lane.held_alts[0] = out_alts[i * 3 + 0];
++            lane.held_alts[1] = out_alts[i * 3 + 1];
++            lane.held_alts[2] = out_alts[i * 3 + 2];
++            lane.held_x1b = if (out_sib[i].x1b >= 0) @intCast(out_sib[i].x1b) else 0xFFFF_FFFF;
++            lane.held_x1b_conf = out_sib[i].x1b_conf;
++            lane.held_x1bc = if (out_sib[i].x1bc >= 0) @intCast(out_sib[i].x1bc) else 0xFFFF_FFFF;
++            lane.held_x1bc_conf = out_sib[i].x1bc_conf;
++            lane.held_axb = if (out_sib[i].axb >= 0) @intCast(out_sib[i].axb) else 0xFFFF_FFFF;
++            lane.held_axb_conf = out_sib[i].axb_conf;
+             lane.nheld = d;
+             lane.ntree = 0;
+         }
+@@ -937,6 +983,9 @@ pub const Lanes = struct {
+                 var hit_sib = false;
+                 var w_is_tree = false;
+                 var x1_row: ?usize = null;
++                var x1b_row: ?usize = null;
++                var ax_row: ?usize = null;
++                var ab_row: ?usize = null;
+                 if (w.parents) |ps| {
+                     for (1..nr) |r| {
+                         if (ps[r] != @as(i32, @intCast(r - 1))) {
+@@ -953,6 +1002,11 @@ pub const Lanes = struct {
+                                 const dt = if (rr <= w.held) lane.held[rr - 1] else w.tokens[rr - 1 - w.held];
+                                 if (at == 0 and lane.held_alts[0].id1 != 0xFFFF_FFFF and dt == lane.held_alts[0].id1) {
+                                     x1_row = rr;
++                                } else if (x1_row != null and at == x1_row.? and lane.held_x1b != 0xFFFF_FFFF and dt == lane.held_x1b) {
++                                    x1b_row = rr;
++                                } else if (at == 1 and o.drafts[0] == lane.held[0]) {
++                                    if (lane.nheld >= 2 and dt == lane.held[1]) ab_row = rr;
++                                    if (lane.held_alts[1].id1 != 0xFFFF_FFFF and dt == lane.held_alts[1].id1) ax_row = rr;
+                                 }
+                                 if (dt == want) {
+                                     next_r = rr;
+@@ -968,6 +1022,7 @@ pub const Lanes = struct {
+                         } else break;
+                     }
+                 } else {
++                    if (nr >= 3 and lane.nheld >= 2 and o.drafts[0] == lane.held[0] and o.drafts[1] == lane.held[1]) ab_row = 2;
+                     for (0..n_drafts) |j| {
+                         const dt = if (j < w.held) lane.held[j] else w.tokens[j - w.held];
+                         if (o.sampled[j] == dt) {
+@@ -995,14 +1050,33 @@ pub const Lanes = struct {
+                     const x1_tok = lane.held_alts[0].id1;
+                     const x2_tok = lane.held_alts[0].id2;
+                     const ax_tok = lane.held_alts[1].id1;
++                    const abx_tok = lane.held_alts[2].id1;
++                    if (s0 != a_tok) {
++                        const qs = lane.held_alts[0].q_share1;
++                        const qb: usize = if (qs < 0.20) 0 else if (qs < 0.40) 1 else if (qs < 0.60) 2 else 3;
++                        l.sh_qs_n[qb] += 1;
++                        if (x1_tok != 0xFFFF_FFFF and s0 == x1_tok) l.sh_qs_hit[qb] += 1;
++                    }
+                     if (s0 == a_tok) {
+                         l.sh_hit_a += 1;
+                         if (nr >= 2 and o.drafts[0] == a_tok) {
+                             const s1 = o.sampled[1];
+-                            if (lane.nheld >= 2 and s1 == lane.held[1]) l.sh_hit_ab += 1;
+-                            if (ax_tok != 0xFFFF_FFFF and s1 == ax_tok) l.sh_hit_ax += 1;
+-                            if (nr >= 3 and !w_is_tree and o.drafts[1] == lane.held[1] and s1 == lane.held[1] and lane.nheld >= 3 and o.sampled[2] == lane.held[2]) {
+-                                l.sh_hit_abc += 1;
++                            if (lane.nheld >= 2 and s1 == lane.held[1]) {
++                                l.sh_hit_ab += 1;
++                                if (ab_row) |abr| {
++                                    const s2 = o.sampled[abr];
++                                    if (lane.nheld >= 3 and s2 == lane.held[2]) l.sh_hit_abc += 1;
++                                    if (abx_tok != 0xFFFF_FFFF and s2 == abx_tok) l.sh_hit_abx += 1;
++                                }
++                            } else if (ax_tok != 0xFFFF_FFFF and s1 == ax_tok) {
++                                l.sh_hit_ax += 1;
++                                if (ax_row) |axr| {
++                                    l.sh_ax_ver += 1;
++                                    l.sh_axb_pred += @as(f64, lane.held_axb_conf);
++                                    if (lane.held_axb != 0xFFFF_FFFF and o.sampled[axr] == lane.held_axb) {
++                                        l.sh_hit_axb += 1;
++                                    }
++                                }
+                             }
+                         }
+                     } else if (x1_tok != 0xFFFF_FFFF and s0 == x1_tok) {
+@@ -1012,6 +1086,13 @@ pub const Lanes = struct {
+                             l.sh_x1b_pred += @as(f64, lane.held_x1b_conf);
+                             if (lane.held_x1b != 0xFFFF_FFFF and o.sampled[xr] == lane.held_x1b) {
+                                 l.sh_hit_x1b += 1;
++                                if (x1b_row) |x1br| {
++                                    l.sh_x1b_ver += 1;
++                                    l.sh_x1bc_pred += @as(f64, lane.held_x1bc_conf);
++                                    if (lane.held_x1bc != 0xFFFF_FFFF and o.sampled[x1br] == lane.held_x1bc) {
++                                        l.sh_hit_x1bc += 1;
++                                    }
++                                }
+                             }
+                         }
+                     } else if (x2_tok != 0xFFFF_FFFF and s0 == x2_tok) {
+@@ -1028,18 +1109,17 @@ pub const Lanes = struct {
+                     }
+                     if ((l.sh_rounds % 100) == 0) {
+                         const r_f: f64 = @floatFromInt(l.sh_rounds);
+-                        const gap_all = if (l.gap_cnt > 0) l.gap_sum_ms / @as(f64, @floatFromInt(l.gap_cnt)) else 0.0;
+-                        const gap_c1 = if (l.gap_c1_cnt > 0) l.gap_c1_sum / @as(f64, @floatFromInt(l.gap_c1_cnt)) else 0.0;
+-                        const gap_c4 = if (l.gap_c4_cnt > 0) l.gap_c4_sum / @as(f64, @floatFromInt(l.gap_c4_cnt)) else 0.0;
+-                        const p0 = if (l.sh_conf_n[0] > 0) l.sh_conf_pred[0] / @as(f64, @floatFromInt(l.sh_conf_n[0])) else 0.0;
+-                        const h0 = if (l.sh_conf_n[0] > 0) @as(f64, @floatFromInt(l.sh_conf_hit[0])) / @as(f64, @floatFromInt(l.sh_conf_n[0])) else 0.0;
+-                        const p1 = if (l.sh_conf_n[1] > 0) l.sh_conf_pred[1] / @as(f64, @floatFromInt(l.sh_conf_n[1])) else 0.0;
+-                        const h1 = if (l.sh_conf_n[1] > 0) @as(f64, @floatFromInt(l.sh_conf_hit[1])) / @as(f64, @floatFromInt(l.sh_conf_n[1])) else 0.0;
+-                        const p2 = if (l.sh_conf_n[2] > 0) l.sh_conf_pred[2] / @as(f64, @floatFromInt(l.sh_conf_n[2])) else 0.0;
+-                        const h2 = if (l.sh_conf_n[2] > 0) @as(f64, @floatFromInt(l.sh_conf_hit[2])) / @as(f64, @floatFromInt(l.sh_conf_n[2])) else 0.0;
+                         const x1b_p = if (l.sh_x1_ver > 0) l.sh_x1b_pred / @as(f64, @floatFromInt(l.sh_x1_ver)) else 0.0;
+                         const x1b_h = if (l.sh_x1_ver > 0) @as(f64, @floatFromInt(l.sh_hit_x1b)) / @as(f64, @floatFromInt(l.sh_x1_ver)) else 0.0;
+-                        std.log.info("ergo r24: n={d} tree={d} sib_hit={d} avg_rows={d:.2} avg_comm={d:.3} | A={d:.1}% X1={d:.1}% X2={d:.1}% AB={d:.1}% AX={d:.1}% X1B|X1={d:.3}/{d:.3}({d}) | conf0={d:.3}/{d:.3} c1={d:.3}/{d:.3} c2={d:.3}/{d:.3} | gpu_gap={d:.3}ms(c1={d:.3},c4={d:.3})", .{
++                        const x1bc_p = if (l.sh_x1b_ver > 0) l.sh_x1bc_pred / @as(f64, @floatFromInt(l.sh_x1b_ver)) else 0.0;
++                        const x1bc_h = if (l.sh_x1b_ver > 0) @as(f64, @floatFromInt(l.sh_hit_x1bc)) / @as(f64, @floatFromInt(l.sh_x1b_ver)) else 0.0;
++                        const axb_p = if (l.sh_ax_ver > 0) l.sh_axb_pred / @as(f64, @floatFromInt(l.sh_ax_ver)) else 0.0;
++                        const axb_h = if (l.sh_ax_ver > 0) @as(f64, @floatFromInt(l.sh_hit_axb)) / @as(f64, @floatFromInt(l.sh_ax_ver)) else 0.0;
++                        const q0r = if (l.sh_qs_n[0] > 0) 100.0 * @as(f64, @floatFromInt(l.sh_qs_hit[0])) / @as(f64, @floatFromInt(l.sh_qs_n[0])) else 0.0;
++                        const q1r = if (l.sh_qs_n[1] > 0) 100.0 * @as(f64, @floatFromInt(l.sh_qs_hit[1])) / @as(f64, @floatFromInt(l.sh_qs_n[1])) else 0.0;
++                        const q2r = if (l.sh_qs_n[2] > 0) 100.0 * @as(f64, @floatFromInt(l.sh_qs_hit[2])) / @as(f64, @floatFromInt(l.sh_qs_n[2])) else 0.0;
++                        const q3r = if (l.sh_qs_n[3] > 0) 100.0 * @as(f64, @floatFromInt(l.sh_qs_hit[3])) / @as(f64, @floatFromInt(l.sh_qs_n[3])) else 0.0;
++                        std.log.info("ergo r25: n={d} tree={d} sib_hit={d} rows={d:.2} comm={d:.3} | A={d:.1}% X1={d:.1}% AB={d:.1}% AX={d:.1}% ABX={d:.1}% | X1B={d:.2}/{d:.2}({d}) X1BC={d:.2}/{d:.2}({d}) AXB={d:.2}/{d:.2}({d}) | qs=[{d:.0}%({d}),{d:.0}%({d}),{d:.0}%({d}),{d:.0}%({d})]", .{
+                             l.sh_rounds,
+                             l.sh_tree_rounds,
+                             l.sh_tree_sib_hits,
+@@ -1047,12 +1127,13 @@ pub const Lanes = struct {
+                             @as(f64, @floatFromInt(l.sh_comm_sum)) / r_f,
+                             100.0 * @as(f64, @floatFromInt(l.sh_hit_a)) / r_f,
+                             100.0 * @as(f64, @floatFromInt(l.sh_hit_x1)) / r_f,
+-                            100.0 * @as(f64, @floatFromInt(l.sh_hit_x2)) / r_f,
+                             100.0 * @as(f64, @floatFromInt(l.sh_hit_ab)) / r_f,
+                             100.0 * @as(f64, @floatFromInt(l.sh_hit_ax)) / r_f,
++                            100.0 * @as(f64, @floatFromInt(l.sh_hit_abx)) / r_f,
+                             x1b_p, x1b_h, l.sh_x1_ver,
+-                            p0, h0, p1, h1, p2, h2,
+-                            gap_all, gap_c1, gap_c4,
++                            x1bc_p, x1bc_h, l.sh_x1b_ver,
++                            axb_p, axb_h, l.sh_ax_ver,
++                            q0r, l.sh_qs_n[0], q1r, l.sh_qs_n[1], q2r, l.sh_qs_n[2], q3r, l.sh_qs_n[3],
+                         });
+                     }
+                 }
+@@ -1108,8 +1189,18 @@ pub const Lanes = struct {
+         return lane.nheld;
+     }
+ 
+-    /// R24: Lazy best-first fixed-width dynamic tree builder (called in windows.plan(), preserving 100% async_draft overlap!).
+-    /// Builds optimal probability-ordered subtree over {A, AB, ABC.. trunk} U {X1->X1B, X2, AX siblings} with 0 B extra VRAM.
++    fn priceSib(p_top: f64, d1: f32, q_share: f32, alpha: f64, beta: f64, cap: f64, q_blend: f64, q_gamma: f64, q_pow: f64) f64 {
++        const rem = 1.0 - p_top;
++        const r_gap = @min(rem * cap, p_top * @exp(-alpha * @as(f64, d1)) * beta);
++        if (q_blend <= 0.0) return r_gap;
++        const qs = std.math.clamp(@as(f64, q_share), 0.0, 1.0);
++        const q_term = if (q_pow == 1.0) qs else std.math.pow(f64, qs, q_pow);
++        const r_q = rem * @min(cap, q_gamma * q_term);
++        return (1.0 - q_blend) * r_gap + q_blend * r_q;
++    }
++
++    /// R24/R25: Lazy best-first fixed-width dynamic tree builder (called in windows.plan(), preserving 100% async_draft overlap!).
++    /// Builds optimal probability-ordered subtree over trunk U {X1->X1B->X1BC, AX->AXB, ABX, X2} with 0 B extra VRAM.
+     fn treeFn(p: *anyopaque, s: *lanes.Stream, a: std.mem.Allocator) anyerror!?be.Held {
+         const l = of(p);
+         try l.ensureDraftSynced();
+@@ -1125,12 +1216,20 @@ pub const Lanes = struct {
+         const max_nodes: usize = @min(@as(usize, dspark.DRAFTS), @as(usize, @intCast(room_i)));
+         if (max_nodes <= 1) return null;
+ 
+-        // Calibrated sibling pricing: lone streams (C=1, cheap w4->w5 slope) vs shared batches (C>=2, tighter sh8..sh16 slope)
+-        const is_shared = (l.lanes.count() > 1);
+-        const alpha: f64 = if (is_shared) l.tree_alpha_sh else l.tree_alpha;
+-        const beta: f64 = if (is_shared) l.tree_beta_sh else l.tree_beta;
+-        const cap: f64 = if (is_shared) l.tree_cap_sh else l.tree_cap;
+-        const x1b_sc: f64 = if (is_shared) l.tree_x1b_scale_sh else l.tree_x1b_scale;
++        // Concurrency-aware (C=1 vs C=2 vs C>=3) + long-context (>4K) calibrated sibling pricing
++        const n_lanes = l.lanes.count();
++        const is_c4 = (n_lanes >= 3);
++        const is_c2 = (n_lanes == 2);
++        const alpha: f64 = if (is_c4) l.tree_alpha_c4 else if (is_c2) l.tree_alpha_sh else l.tree_alpha;
++        const beta: f64 = if (is_c4) l.tree_beta_c4 else if (is_c2) l.tree_beta_sh else l.tree_beta;
++        const base_cap: f64 = if (is_c4) l.tree_cap_c4 else if (is_c2) l.tree_cap_sh else l.tree_cap;
++        const long_mult: f64 = if (s.cache_len > 4096) @as(f64, l.tree_long_boost) else 1.0;
++        const cap: f64 = @min(0.85, base_cap * long_mult);
++        const x1b_sc: f64 = if (n_lanes > 1) l.tree_x1b_scale_sh else l.tree_x1b_scale;
++        const q_blend: f64 = l.tree_q_blend;
++        const base_qg: f64 = if (n_lanes > 1) l.tree_q_gamma_sh else l.tree_q_gamma;
++        const q_gamma: f64 = base_qg * long_mult;
++        const q_pow: f64 = l.tree_q_pow;
+ 
+         const Cand = struct {
+             tok: u32,
+@@ -1138,7 +1237,7 @@ pub const Lanes = struct {
+             reach: f64,
+             is_trunk: bool,
+         };
+-        var cands: [dspark.DRAFTS + 4]Cand = undefined;
++        var cands: [dspark.DRAFTS + 8]Cand = undefined;
+         var nc: usize = 0;
+ 
+         // 1. Add trunk chain A, AB, ABC, ...
+@@ -1156,29 +1255,38 @@ pub const Lanes = struct {
+             nc += 1;
+         }
+ 
+-        // 2. Add root sibling X1 (k=0, 2nd highest Markov logit)
++        // 2. Add root sibling branch X1 -> X1B -> X1BC
+         var r_x1: f64 = 0.0;
+         var idx_x1: i32 = -1;
+         const alt0 = lane.held_alts[0];
+         if (l.tree_max_sib >= 1 and alt0.id1 != 0xFFFF_FFFF and alt0.id1 != lane.held[0]) {
+-            const raw_r1 = p0 * @exp(-alpha * @as(f64, alt0.d1)) * beta;
+-            r_x1 = @min((1.0 - p0) * cap, raw_r1);
++            r_x1 = priceSib(p0, alt0.d1, alt0.q_share1, alpha, beta, cap, q_blend, q_gamma, q_pow);
+             if (r_x1 > 0.01) {
+                 idx_x1 = @intCast(nc);
+                 cands[nc] = .{ .tok = alt0.id1, .orig_parent = -1, .reach = r_x1, .is_trunk = false };
+                 nc += 1;
+             }
+         }
+-        // 2b. Add 2-token sibling continuation X1 -> X1B (k=1 given prev=X1, scored with exact conf(h[1], X1))
++        var r_x1b: f64 = 0.0;
++        var idx_x1b: i32 = -1;
+         if (l.tree_x1b and idx_x1 >= 0 and lane.nheld >= 2 and lane.held_x1b != 0xFFFF_FFFF) {
+             const p_x1b = std.math.clamp(clampedConf(lane.held_x1b_conf) * x1b_sc, 0.01, 0.99);
+-            const r_x1b = r_x1 * p_x1b;
++            r_x1b = r_x1 * p_x1b;
+             if (r_x1b > 0.01) {
++                idx_x1b = @intCast(nc);
+                 cands[nc] = .{ .tok = lane.held_x1b, .orig_parent = idx_x1, .reach = r_x1b, .is_trunk = false };
+                 nc += 1;
+             }
+         }
+-        // 3. Add root sibling X2 (k=0, 3rd highest Markov logit)
++        if (l.tree_x1bc and idx_x1b >= 0 and lane.nheld >= 3 and lane.held_x1bc != 0xFFFF_FFFF) {
++            const p_x1bc = std.math.clamp(clampedConf(lane.held_x1bc_conf) * @as(f64, l.tree_x1bc_scale), 0.01, 0.99);
++            const r_x1bc = r_x1b * p_x1bc;
++            if (r_x1bc > 0.01) {
++                cands[nc] = .{ .tok = lane.held_x1bc, .orig_parent = idx_x1b, .reach = r_x1bc, .is_trunk = false };
++                nc += 1;
++            }
++        }
++        // 3. Optional root sibling X2
+         if (l.tree_x2 and l.tree_max_sib >= 2 and alt0.id2 != 0xFFFF_FFFF and alt0.id2 != lane.held[0] and alt0.id2 != alt0.id1) {
+             const rem = @max(0.0, 1.0 - p0 - r_x1);
+             const raw_r2 = p0 * @exp(-alpha * @as(f64, alt0.d2)) * @as(f64, l.tree_beta2);
+@@ -1188,22 +1296,43 @@ pub const Lanes = struct {
+                 nc += 1;
+             }
+         }
+-        // 4. Add depth-1 sibling AX (k=1, 2nd highest Markov logit given prev=A)
++        // 4. Depth-1 sibling branch AX -> AXB
++        var r_ax: f64 = 0.0;
++        var idx_ax: i32 = -1;
+         const alt1 = lane.held_alts[1];
+         if (l.tree_ax and l.tree_max_sib >= 1 and lane.nheld >= 2 and alt1.id1 != 0xFFFF_FFFF and alt1.id1 != lane.held[1]) {
+             const p1 = clampedConf(lane.held_conf[1]);
+-            const raw_ax = p1 * @exp(-alpha * @as(f64, alt1.d1)) * beta;
+-            const r_ax = p0 * @min((1.0 - p1) * cap, raw_ax);
++            r_ax = p0 * priceSib(p1, alt1.d1, alt1.q_share1, alpha, beta, cap, q_blend, q_gamma, q_pow);
+             if (r_ax > 0.01) {
++                idx_ax = @intCast(nc);
+                 cands[nc] = .{ .tok = alt1.id1, .orig_parent = 0, .reach = r_ax, .is_trunk = false };
+                 nc += 1;
+             }
+         }
++        if (l.tree_axb and idx_ax >= 0 and lane.nheld >= 3 and lane.held_axb != 0xFFFF_FFFF) {
++            const p_axb = std.math.clamp(clampedConf(lane.held_axb_conf) * @as(f64, l.tree_axb_scale), 0.01, 0.99);
++            const r_axb = r_ax * p_axb;
++            if (r_axb > 0.01) {
++                cands[nc] = .{ .tok = lane.held_axb, .orig_parent = idx_ax, .reach = r_axb, .is_trunk = false };
++                nc += 1;
++            }
++        }
++        // 5. Depth-2 trunk sibling ABX (0 extra Markov passes!)
++        const alt2 = lane.held_alts[2];
++        if (l.tree_abx and l.tree_max_sib >= 1 and lane.nheld >= 3 and alt2.id1 != 0xFFFF_FFFF and alt2.id1 != lane.held[2]) {
++            const p1 = clampedConf(lane.held_conf[1]);
++            const p2 = clampedConf(lane.held_conf[2]);
++            const r_abx = (p0 * p1) * priceSib(p2, alt2.d1, alt2.q_share1, alpha, beta, cap, q_blend, q_gamma, q_pow);
++            if (r_abx > 0.01) {
++                cands[nc] = .{ .tok = alt2.id1, .orig_parent = 1, .reach = r_abx, .is_trunk = false };
++                nc += 1;
++            }
++        }
+ 
+         // Greedy best-first topological selection (parent always precedes child; descending reach order!)
+         const take_n = @min(nc, max_nodes);
+-        var picked: [dspark.DRAFTS + 4]bool = @splat(false);
+-        var orig_to_new: [dspark.DRAFTS + 4]i32 = @splat(-1);
++        var picked: [dspark.DRAFTS + 8]bool = @splat(false);
++        var orig_to_new: [dspark.DRAFTS + 8]i32 = @splat(-1);
+         var any_sib = false;
+         var out_n: usize = 0;
+         while (out_n < take_n) : (out_n += 1) {
+@@ -1383,20 +1512,24 @@ pub const Lanes = struct {
+         }
+         var out: [dspark.MAX_STREAMS * dspark.DRAFTS]i32 = undefined;
+         var out_conf: [dspark.MAX_STREAMS * dspark.DRAFTS]f32 = undefined;
+-        var out_alts: [dspark.MAX_STREAMS * 2]dspark.Drafter.AltStep = undefined;
+-        var out_x1b: [dspark.MAX_STREAMS]i32 = undefined;
+-        var out_x1b_conf: [dspark.MAX_STREAMS]f32 = undefined;
+-        try l.e.finishDraft(batch.len, K, out[0 .. batch.len * K], out_conf[0 .. batch.len * K], out_alts[0 .. batch.len * 2], out_x1b[0..batch.len], out_x1b_conf[0..batch.len]);
++        var out_alts: [dspark.MAX_STREAMS * 3]dspark.Drafter.AltStep = undefined;
++        var out_sib: [dspark.MAX_STREAMS]dspark.Drafter.SibExtra = undefined;
++        try l.e.finishDraft(batch.len, K, out[0 .. batch.len * K], out_conf[0 .. batch.len * K], out_alts[0 .. batch.len * 3], out_sib[0..batch.len]);
+         for (batch, 0..) |b, i| {
+             const d = @min(b.depth, @as(u32, @intCast(K)));
+             for (0..d) |j| {
+                 b.lane.held[j] = @intCast(out[i * K + j]);
+                 b.lane.held_conf[j] = out_conf[i * K + j];
+             }
+-            b.lane.held_alts[0] = out_alts[i * 2 + 0];
+-            b.lane.held_alts[1] = out_alts[i * 2 + 1];
+-            b.lane.held_x1b = if (out_x1b[i] >= 0) @intCast(out_x1b[i]) else 0xFFFF_FFFF;
+-            b.lane.held_x1b_conf = out_x1b_conf[i];
++            b.lane.held_alts[0] = out_alts[i * 3 + 0];
++            b.lane.held_alts[1] = out_alts[i * 3 + 1];
++            b.lane.held_alts[2] = out_alts[i * 3 + 2];
++            b.lane.held_x1b = if (out_sib[i].x1b >= 0) @intCast(out_sib[i].x1b) else 0xFFFF_FFFF;
++            b.lane.held_x1b_conf = out_sib[i].x1b_conf;
++            b.lane.held_x1bc = if (out_sib[i].x1bc >= 0) @intCast(out_sib[i].x1bc) else 0xFFFF_FFFF;
++            b.lane.held_x1bc_conf = out_sib[i].x1bc_conf;
++            b.lane.held_axb = if (out_sib[i].axb >= 0) @intCast(out_sib[i].axb) else 0xFFFF_FFFF;
++            b.lane.held_axb_conf = out_sib[i].axb_conf;
+             b.lane.nheld = d;
+             b.lane.ntree = 0;
+         }
+@@ -1507,16 +1640,29 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .tree_alpha = envFloatDefault("TF_ERGO_TREE_ALPHA", 0.58),
+             .tree_beta = envFloatDefault("TF_ERGO_TREE_BETA", 0.85),
+             .tree_beta2 = envFloatDefault("TF_ERGO_TREE_BETA2", 0.50),
+-            .tree_cap = envFloatDefault("TF_ERGO_TREE_CAP", 0.70),
++            .tree_cap = envFloatDefault("TF_ERGO_TREE_CAP", 0.72),
+             .tree_alpha_sh = envFloatDefault("TF_ERGO_TREE_ALPHA_SH", 0.70),
+             .tree_beta_sh = envFloatDefault("TF_ERGO_TREE_BETA_SH", 0.75),
+-            .tree_cap_sh = envFloatDefault("TF_ERGO_TREE_CAP_SH", 0.55),
++            .tree_cap_sh = envFloatDefault("TF_ERGO_TREE_CAP_SH", 0.56),
++            .tree_alpha_c4 = envFloatDefault("TF_ERGO_TREE_ALPHA_C4", 0.75),
++            .tree_beta_c4 = envFloatDefault("TF_ERGO_TREE_BETA_C4", 0.72),
++            .tree_cap_c4 = envFloatDefault("TF_ERGO_TREE_CAP_C4", 0.46),
++            .tree_long_boost = envFloatDefault("TF_ERGO_TREE_LONG_BOOST", 1.12),
++            .tree_q_blend = envFloatDefault("TF_ERGO_TREE_Q_BLEND", 1.00),
++            .tree_q_gamma = envFloatDefault("TF_ERGO_TREE_Q_GAMMA", 0.70),
++            .tree_q_gamma_sh = envFloatDefault("TF_ERGO_TREE_Q_GAMMA_SH", 0.65),
++            .tree_q_pow = envFloatDefault("TF_ERGO_TREE_Q_POW", 1.00),
+             .tree_x2 = envBoolDefault("TF_ERGO_TREE_X2", false),
+             .tree_ax = envBoolDefault("TF_ERGO_TREE_AX", true),
+             .tree_x1b = envBoolDefault("TF_ERGO_TREE_X1B", true),
++            .tree_x1bc = envBoolDefault("TF_ERGO_TREE_X1BC", true),
++            .tree_axb = envBoolDefault("TF_ERGO_TREE_AXB", true),
++            .tree_abx = envBoolDefault("TF_ERGO_TREE_ABX", true),
+             .tree_x1b_scale = envFloatDefault("TF_ERGO_TREE_X1B_SCALE", 1.0),
+             .tree_x1b_scale_sh = envFloatDefault("TF_ERGO_TREE_X1B_SCALE_SH", 0.95),
+-            .r24_log = envBoolDefault("TF_ERGO_R24_LOG", false),
++            .tree_x1bc_scale = envFloatDefault("TF_ERGO_TREE_X1BC_SCALE", 1.12),
++            .tree_axb_scale = envFloatDefault("TF_ERGO_TREE_AXB_SCALE", 0.95),
++            .r24_log = envBoolDefault("TF_ERGO_R25_LOG", envBoolDefault("TF_ERGO_R24_LOG", false)),
+         },
+         .session = session,
+     };

@@ -1,0 +1,712 @@
+diff --git a/zig/kernels/cuda/ergo/dspark.cu b/zig/kernels/cuda/ergo/dspark.cu
+index a9d058c4..0ae49d5a 100644
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -358,6 +358,125 @@ __device__ __forceinline__ uint2 e4m3x4_to_f16x4_ds(uint32_t u4b) {
+     return make_uint2(h01, h23);
+ }
+ 
++// R43: Normalized 128-point FWHT across 128 threads (1 element/thread) using vals[128] in SMEM.
++__device__ __forceinline__ float fwht128_blk_ds(float x, float* vals, int d) {
++#pragma unroll
++    for (int m = 1; m < 32; m <<= 1) {
++        const float o = __shfl_xor_sync(0xffffffffu, x, m);
++        x = (d & m) ? (o - x) : (x + o);
++    }
++    vals[d] = x;
++    __syncthreads();
++    {
++        const float o = vals[d ^ 32];
++        x = (d & 32) ? (o - x) : (x + o);
++    }
++    __syncthreads();
++    vals[d] = x;
++    __syncthreads();
++    {
++        const float o = vals[d ^ 64];
++        x = (d & 64) ? (o - x) : (x + o);
++    }
++    return x * 0.08838834764831845f; // 1 / sqrt(128)
++}
++
++// R43: Exact bit-for-bit S8x4 -> FP16x4 (5 ALU ops, 0 rounding error for all int8_t in [-128, 127]).
++__device__ __forceinline__ uint2 s8x4_to_f16x4_ds(uint32_t u4b) {
++    const uint32_t x = u4b ^ 0x80808080u;
++    uint32_t h01 = __byte_perm(x, 0x6464u, 0x5140u);
++    uint32_t h23 = __byte_perm(x, 0x6464u, 0x5342u);
++    const uint32_t bias = 0x64806480u; // two FP16 1152.0f
++    asm("sub.f16x2 %0, %1, %2;" : "=r"(h01) : "r"(h01), "r"(bias));
++    asm("sub.f16x2 %0, %1, %2;" : "=r"(h23) : "r"(h23), "r"(bias));
++    return make_uint2(h01, h23);
++}
++
++// R43: Hadamard-rotated S8 (INT8) QK-norm + RoPE + KV ring store (3.9-4.3x lower error than FP8 at 1 B/el!).
++// Grid: (n_q + n_kv, rows, 1), Block: 128.
++extern "C" __global__ void __launch_bounds__(128) ergo_dspark_qk_rope_s8_rot(
++    const __nv_bfloat16* __restrict__ qkv_in,
++    const __nv_bfloat16* __restrict__ q_norm,
++    const __nv_bfloat16* __restrict__ k_norm,
++    const float2* __restrict__ rope_cs,
++    const int32_t* __restrict__ pos_buf,
++    const int32_t* __restrict__ slot_buf,
++    __nv_bfloat16* __restrict__ q_out,
++    unsigned char* __restrict__ kc,      // [slots, ring, n_kv, 128] int8_t stored as u8
++    float* __restrict__ ks,              // [slots, ring, n_kv]
++    unsigned char* __restrict__ vc,      // [slots, ring, n_kv, 128] int8_t stored as u8
++    float* __restrict__ vs_arr,          // [slots, ring, n_kv]
++    int rows, int n_q, int n_kv, int ring, float eps) {
++    __shared__ float smem[8];
++    __shared__ float vals[128];
++    const int d = threadIdx.x;
++    const int r = blockIdx.y;
++    if (r >= rows) return;
++    const int pos = pos_buf[r];
++    const int slot = slot_buf[r];
++    const int kv_pos = pos % ring;
++    const int h_idx = blockIdx.x;
++    const int qkv_stride = (n_q + 2 * n_kv) * 128;
++    const __nv_bfloat16* row_ptr = qkv_in + (size_t)r * qkv_stride;
++
++    const int half_d = d & 63;
++    const float2 cs = __ldg(rope_cs + (size_t)r * 64 + half_d);
++    const float c = cs.x, s = cs.y;
++
++    if (n_q > 0 && h_idx < n_q) {
++        const __nv_bfloat16* src = row_ptr + (size_t)h_idx * 128;
++        const float x = bf2f(src[d]);
++        const float inv = rsqrtf(block_sum<128>(x * x, smem) / 128.0f + eps);
++        vals[d] = x * inv * bf2f(q_norm[d]);
++        __syncthreads();
++        const float v0 = vals[half_d], v1 = vals[half_d + 64];
++        const float rq = (d < 64) ? (v0 * c - v1 * s) : (v1 * c + v0 * s);
++        __syncthreads();
++        const float hq = fwht128_blk_ds(rq, vals, d);
++        q_out[((size_t)r * n_q + h_idx) * 128 + d] = f2bf(hq);
++    } else {
++        const int kvh = h_idx - n_q;
++        if (kvh >= n_kv) return;
++        const __nv_bfloat16* ks_in = row_ptr + (size_t)(n_q + kvh) * 128;
++        const __nv_bfloat16* vs_in = row_ptr + (size_t)(n_q + n_kv + kvh) * 128;
++        const float x = bf2f(ks_in[d]);
++        const float inv = rsqrtf(block_sum<128>(x * x, smem) / 128.0f + eps);
++        vals[d] = x * inv * bf2f(k_norm[d]);
++        __syncthreads();
++        const float v0 = vals[half_d], v1 = vals[half_d + 64];
++        const float rk = (d < 64) ? (v0 * c - v1 * s) : (v1 * c + v0 * s);
++        __syncthreads();
++        const float out_k = fwht128_blk_ds(rk, vals, d);
++        __syncthreads();
++        const float out_v = fwht128_blk_ds(bf2f(vs_in[d]), vals, d);
++
++        float ak = fabsf(out_k), av = fabsf(out_v);
++        for (int off = 16; off > 0; off >>= 1) {
++            ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off));
++            av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off));
++        }
++        if ((d & 31) == 0) {
++            smem[d >> 5] = ak;
++            smem[4 + (d >> 5)] = av;
++        }
++        __syncthreads();
++        const float k_amax = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
++        const float v_amax = fmaxf(fmaxf(smem[4], smem[5]), fmaxf(smem[6], smem[7]));
++
++        const float k_sc = (k_amax > 1e-12f) ? (k_amax / 127.0f) : 1.0f;
++        const float v_sc = (v_amax > 1e-12f) ? (v_amax / 127.0f) : 1.0f;
++        const size_t h_off = ((size_t)slot * ring + kv_pos) * n_kv + kvh;
++        if (d == 0) {
++            ks[h_off] = k_sc;
++            vs_arr[h_off] = v_sc;
++        }
++        const int ik = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, out_k * (1.0f / k_sc))));
++        const int iv = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, out_v * (1.0f / v_sc))));
++        kc[h_off * 128 + d] = (unsigned char)(int8_t)ik;
++        vc[h_off * 128 + d] = (unsigned char)(int8_t)iv;
++    }
++}
++
+ __device__ __forceinline__ void mma_m16n8k16_f16_ds(float& d0, float& d1, float& d2, float& d3,
+                                                     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                     uint32_t b0, uint32_t b1) {
+@@ -713,7 +832,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) ergo_dspark_attn_bf16_tc(
+ 
+ // TensorCore GQA Block-Attention for DSpark Scaled FP8 E4M3 KV cache (168 regs, 0 spills, 33.3 KiB SMEM -> 3 blk/SM!).
+ // Grid: (n_kv, S, nch), Block: 128.
+-extern "C" __global__ void __launch_bounds__(128, 3) ergo_dspark_attn_fp8_tc(
++template <bool IS_S8>
++__device__ __forceinline__ void dspark_attn_byte_tc_body(
+     const __nv_bfloat16* __restrict__ q,
+     const unsigned char* __restrict__ kc,
+     const float* __restrict__ ks,
+@@ -855,14 +975,18 @@ extern "C" __global__ void __launch_bounds__(128, 3) ergo_dspark_attn_fp8_tc(
+             const int r = idx >> 3;
+             const int c16 = idx & 7;
+             const uint4 kr = *reinterpret_cast<const uint4*>(&sm_k_raw[st][r][c16 * 16]);
+-            const uint2 kw0 = e4m3x4_to_f16x4_ds(kr.x), kw1 = e4m3x4_to_f16x4_ds(kr.y);
+-            const uint2 kw2 = e4m3x4_to_f16x4_ds(kr.z), kw3 = e4m3x4_to_f16x4_ds(kr.w);
++            const uint2 kw0 = IS_S8 ? s8x4_to_f16x4_ds(kr.x) : e4m3x4_to_f16x4_ds(kr.x);
++            const uint2 kw1 = IS_S8 ? s8x4_to_f16x4_ds(kr.y) : e4m3x4_to_f16x4_ds(kr.y);
++            const uint2 kw2 = IS_S8 ? s8x4_to_f16x4_ds(kr.z) : e4m3x4_to_f16x4_ds(kr.z);
++            const uint2 kw3 = IS_S8 ? s8x4_to_f16x4_ds(kr.w) : e4m3x4_to_f16x4_ds(kr.w);
+             *reinterpret_cast<uint4*>(&sm_k[r][swz8_bf16(r, c16 * 2)])     = make_uint4(kw0.x, kw0.y, kw1.x, kw1.y);
+             *reinterpret_cast<uint4*>(&sm_k[r][swz8_bf16(r, c16 * 2 + 1)]) = make_uint4(kw2.x, kw2.y, kw3.x, kw3.y);
+ 
+             const uint4 vr = *reinterpret_cast<const uint4*>(&sm_v_raw[st][r][c16 * 16]);
+-            const uint2 vw0 = e4m3x4_to_f16x4_ds(vr.x), vw1 = e4m3x4_to_f16x4_ds(vr.y);
+-            const uint2 vw2 = e4m3x4_to_f16x4_ds(vr.z), vw3 = e4m3x4_to_f16x4_ds(vr.w);
++            const uint2 vw0 = IS_S8 ? s8x4_to_f16x4_ds(vr.x) : e4m3x4_to_f16x4_ds(vr.x);
++            const uint2 vw1 = IS_S8 ? s8x4_to_f16x4_ds(vr.y) : e4m3x4_to_f16x4_ds(vr.y);
++            const uint2 vw2 = IS_S8 ? s8x4_to_f16x4_ds(vr.z) : e4m3x4_to_f16x4_ds(vr.z);
++            const uint2 vw3 = IS_S8 ? s8x4_to_f16x4_ds(vr.w) : e4m3x4_to_f16x4_ds(vr.w);
+             *reinterpret_cast<uint4*>(&sm_v[r][swz8_bf16(r, c16 * 2)])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+             *reinterpret_cast<uint4*>(&sm_v[r][swz8_bf16(r, c16 * 2 + 1)]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+         }
+@@ -1018,6 +1142,36 @@ extern "C" __global__ void __launch_bounds__(128, 3) ergo_dspark_attn_fp8_tc(
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128, 3) ergo_dspark_attn_fp8_tc(
++    const __nv_bfloat16* __restrict__ q,
++    const unsigned char* __restrict__ kc,
++    const float* __restrict__ ks,
++    const unsigned char* __restrict__ vc,
++    const float* __restrict__ vs,
++    const int32_t* __restrict__ pos0_buf,
++    const int32_t* __restrict__ slot_buf,
++    float* __restrict__ p_out,
++    float* __restrict__ p_ml,
++    __nv_bfloat16* __restrict__ direct_out,
++    int S, int B, int n_q, int n_kv, int window, int ring, int nch, float scale, int is_causal) {
++    dspark_attn_byte_tc_body<false>(q, kc, ks, vc, vs, pos0_buf, slot_buf, p_out, p_ml, direct_out, S, B, n_q, n_kv, window, ring, nch, scale, is_causal);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 3) ergo_dspark_attn_s8_tc(
++    const __nv_bfloat16* __restrict__ q,
++    const unsigned char* __restrict__ kc,
++    const float* __restrict__ ks,
++    const unsigned char* __restrict__ vc,
++    const float* __restrict__ vs,
++    const int32_t* __restrict__ pos0_buf,
++    const int32_t* __restrict__ slot_buf,
++    float* __restrict__ p_out,
++    float* __restrict__ p_ml,
++    __nv_bfloat16* __restrict__ direct_out,
++    int S, int B, int n_q, int n_kv, int window, int ring, int nch, float scale, int is_causal) {
++    dspark_attn_byte_tc_body<true>(q, kc, ks, vc, vs, pos0_buf, slot_buf, p_out, p_ml, direct_out, S, B, n_q, n_kv, window, ring, nch, scale, is_causal);
++}
++
+ // Merge split-K chunks for ergo_dspark_attn_bf16_tc.
+ // Warp-0 parallel exp2f (<= 32 chunks) into SMEM, 128x fewer SFUs. Grid: (S * B, n_q, 1), Block: 128.
+ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_attn_merge(
+@@ -1090,6 +1244,73 @@ extern "C" __global__ void __launch_bounds__(128) ergo_dspark_attn_merge(
+     out[qidx * 128 + d] = __float2bfloat16_rn(o_all * inv);
+ }
+ 
++// R43: Merge + Inverse FWHT-128 for Hadamard-rotated S8 DSpark KV (always called with nch >= 2!).
++extern "C" __global__ void __launch_bounds__(128) ergo_dspark_attn_merge_rot(
++    const float* __restrict__ p_out,
++    const float* __restrict__ p_ml,
++    __nv_bfloat16* __restrict__ out,
++    int S, int B, int n_q, int nch) {
++    __shared__ float w_sh[64];
++    __shared__ float inv_sh;
++    __shared__ float m_w[2];
++    __shared__ float l_w[2];
++    __shared__ float vals[128];
++    const int row = blockIdx.x;
++    const int qh = blockIdx.y;
++    const int d = threadIdx.x;
++    const size_t total_q = (size_t)S * B * n_q;
++    const size_t qidx = (size_t)row * n_q + qh;
++
++    float o_rot = 0.0f;
++    if (nch <= 64) {
++        float mc = -INFINITY, lc = 0.0f;
++        if (d < 64) {
++            mc = (d < nch) ? p_ml[((size_t)d * total_q + qidx) * 2 + 0] : -INFINITY;
++            lc = (d < nch) ? p_ml[((size_t)d * total_q + qidx) * 2 + 1] : 0.0f;
++            float mw = mc;
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) mw = fmaxf(mw, __shfl_xor_sync(0xffffffffu, mw, off));
++            if ((d & 31) == 0) m_w[d >> 5] = mw;
++        }
++        __syncthreads();
++        if (d < 64) {
++            const float m_all = (nch <= 32) ? m_w[0] : fmaxf(m_w[0], m_w[1]);
++            const float w = (d < nch && lc > 0.0f) ? exp2f(mc - m_all) : 0.0f;
++            w_sh[d] = w;
++            const float lw = warp_sum((d < nch) ? (lc * w) : 0.0f);
++            if ((d & 31) == 0) l_w[d >> 5] = lw;
++        }
++        __syncthreads();
++        if (d == 0) {
++            const float l_all = (nch <= 32) ? l_w[0] : (l_w[0] + l_w[1]);
++            inv_sh = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
++        }
++        __syncthreads();
++        float o_all = 0.0f;
++        for (int c = 0; c < nch; ++c) {
++            const float g = w_sh[c];
++            if (g != 0.0f) o_all = fmaf(p_out[((size_t)c * total_q + qidx) * 128 + d], g, o_all);
++        }
++        o_rot = o_all * inv_sh;
++    } else {
++        float m_all = -INFINITY;
++        for (int c = 0; c < nch; ++c) m_all = fmaxf(m_all, p_ml[((size_t)c * total_q + qidx) * 2 + 0]);
++        float l_all = 0.0f, o_all = 0.0f;
++        for (int c = 0; c < nch; ++c) {
++            const float mc = p_ml[((size_t)c * total_q + qidx) * 2 + 0];
++            const float lc = p_ml[((size_t)c * total_q + qidx) * 2 + 1];
++            if (lc > 0.0f) {
++                const float g = exp2f(mc - m_all);
++                l_all += lc * g;
++                o_all += p_out[((size_t)c * total_q + qidx) * 128 + d] * g;
++            }
++        }
++        o_rot = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
++    }
++    const float o_unrot = fwht128_blk_ds(o_rot, vals, d);
++    out[qidx * 128 + d] = __float2bfloat16_rn(o_unrot);
++}
++
+ // Sum 4 ranks of BF16 partial [world, rows, H] -> add to FP32 residual x -> RMSNorm(x, next_norm) -> BF16 h.
+ // Vectorized uint4 + float4, register-cached single pass! Grid: (rows, 1, 1), Block: 512.
+ extern "C" __global__ void __launch_bounds__(512) ergo_dspark_sum_res_norm_bf16(
+diff --git a/zig/kernels/cuda/ergo/glue.cu b/zig/kernels/cuda/ergo/glue.cu
+index f2f273a3..f23209bf 100644
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -3856,6 +3856,135 @@ extern "C" __global__ void __launch_bounds__(128) ergo_q8_tc_c128_nt4_m32_bf16(
+     q8_tc_c128_body<32, 4, 4>(x, w, s, y, M, N, K);
+ }
+ 
++// R43: 128B full-cacheline coalesced paired Q8 wgateup + fused SiLU(gate)*up for DSpark M=17..32 (0 bit diffs, 0 gateup_buf DRAM!)
++template <int BM, int NP, int WK>
++__device__ __forceinline__ void q8_tc_c128_silu_mul_body(
++    const __nv_bfloat16* __restrict__ X,
++    const int8_t* __restrict__ W,
++    const float* __restrict__ S,
++    __nv_bfloat16* __restrict__ Y,
++    int M, int N_half, int K) {
++    constexpr int BN_HALF = NP * 8;
++    constexpr int NT = NP * 2;
++    constexpr int MT = (BM + 15) / 16;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int ld_r = lane >> 3, ld_k = lane & 7;
++    const int n0 = blockIdx.x * BN_HALF;
++    if (n0 >= N_half) return;
++
++    const int4* wp_lo[NT];
++    const int4* wp_hi[NT];
++#pragma unroll
++    for (int j = 0; j < NP; ++j) {
++        const int col0_g = min(n0 + j * 8 + ld_r, N_half - 1);
++        const int col1_g = min(n0 + j * 8 + 4 + ld_r, N_half - 1);
++        wp_lo[j] = reinterpret_cast<const int4*>(W + (size_t)col0_g * K) + ld_k;
++        wp_hi[j] = reinterpret_cast<const int4*>(W + (size_t)col1_g * K) + ld_k;
++        wp_lo[NP + j] = reinterpret_cast<const int4*>(W + (size_t)(N_half + col0_g) * K) + ld_k;
++        wp_hi[NP + j] = reinterpret_cast<const int4*>(W + (size_t)(N_half + col1_g) * K) + ld_k;
++    }
++
++    float acc[MT][NT][4];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int j = 0; j < NT; ++j)
++            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
++
++    const uint32_t perm_lo = (t & 1) ? 0x4342u : 0x4140u;
++    const int total_k128 = K >> 7;
++    const bool g_hi = (g >= 4);
++    const int g_base = (g & 3) << 3;
++
++    for (int k128 = warp; k128 < total_k128; k128 += WK) {
++        int4 wlo[NT], whi[NT];
++        const size_t koff = (size_t)k128 << 3;
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            wlo[j] = ld_evict_i4_q8(wp_lo[j] + koff);
++            whi[j] = ld_evict_i4_q8(wp_hi[j] + koff);
++        }
++        const int kbase = k128 << 7;
++#pragma unroll
++        for (int sub = 0; sub < 8; ++sub) {
++            const int k = kbase + sub * 16;
++            uint32_t a[MT][4];
++#pragma unroll
++            for (int i = 0; i < MT; ++i) {
++                const int r0 = i * 16 + g;
++                const __nv_bfloat16* x0 = X + (size_t)min(r0, M - 1) * K + k + 2 * t;
++                a[i][0] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0) : 0u;
++                a[i][2] = (r0 < M) ? *reinterpret_cast<const uint32_t*>(x0 + 8) : 0u;
++                const int r1 = r0 + 8;
++                const __nv_bfloat16* x1 = X + (size_t)min(r1, M - 1) * K + k + 2 * t;
++                a[i][1] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1) : 0u;
++                a[i][3] = (r1 < M) ? *reinterpret_cast<const uint32_t*>(x1 + 8) : 0u;
++            }
++            const int src_lane = g_base | sub;
++#pragma unroll
++            for (int j = 0; j < NT; ++j) {
++                const uint32_t lx = __shfl_sync(0xffffffffu, wlo[j].x, src_lane);
++                const uint32_t ly = __shfl_sync(0xffffffffu, wlo[j].y, src_lane);
++                const uint32_t lz = __shfl_sync(0xffffffffu, wlo[j].z, src_lane);
++                const uint32_t lw = __shfl_sync(0xffffffffu, wlo[j].w, src_lane);
++                const uint32_t hx = __shfl_sync(0xffffffffu, whi[j].x, src_lane);
++                const uint32_t hy = __shfl_sync(0xffffffffu, whi[j].y, src_lane);
++                const uint32_t hz = __shfl_sync(0xffffffffu, whi[j].z, src_lane);
++                const uint32_t hw = __shfl_sync(0xffffffffu, whi[j].w, src_lane);
++                const uint32_t qx = g_hi ? hx : lx;
++                const uint32_t qy = g_hi ? hy : ly;
++                const uint32_t qz = g_hi ? hz : lz;
++                const uint32_t qw = g_hi ? hw : lw;
++                const uint32_t b0 = s8x2_to_bf16x2_perm((t < 2) ? qx : qy, perm_lo);
++                const uint32_t b1 = s8x2_to_bf16x2_perm((t < 2) ? qz : qw, perm_lo);
++#pragma unroll
++                for (int i = 0; i < MT; ++i) q8_mma_bf16(acc[i][j], a[i], b0, b1);
++            }
++        }
++    }
++
++    __shared__ float red[WK][16][2 * BN_HALF + 1];
++#pragma unroll
++    for (int i = 0; i < MT; ++i) {
++        if (i > 0) __syncthreads();
++        const int r_base = i * 16;
++        const int tile_m = min(16, BM - r_base);
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            const int c0 = j * 8 + 2 * t;
++            if (g < tile_m) { red[warp][g][c0] = acc[i][j][0]; red[warp][g][c0 + 1] = acc[i][j][1]; }
++            if (g + 8 < tile_m) { red[warp][g + 8][c0] = acc[i][j][2]; red[warp][g + 8][c0 + 1] = acc[i][j][3]; }
++        }
++        __syncthreads();
++        for (int idx = threadIdx.x; idx < tile_m * (BN_HALF / 2); idx += WK * 32) {
++            const int r = idx / (BN_HALF / 2), c2 = (idx % (BN_HALF / 2)) * 2;
++            const int gr = r_base + r;
++            if (gr < M && n0 + c2 < N_half) {
++                float g0 = red[0][r][c2], g1 = red[0][r][c2 + 1];
++                float u0 = red[0][r][BN_HALF + c2], u1 = red[0][r][BN_HALF + c2 + 1];
++#pragma unroll
++                for (int w = 1; w < WK; ++w) {
++                    g0 += red[w][r][c2]; g1 += red[w][r][c2 + 1];
++                    u0 += red[w][r][BN_HALF + c2]; u1 += red[w][r][BN_HALF + c2 + 1];
++                }
++                const __nv_bfloat162 gb = __floats2bfloat162_rn(g0 * __ldg(S + n0 + c2), g1 * __ldg(S + n0 + c2 + 1));
++                const __nv_bfloat162 ub = __floats2bfloat162_rn(u0 * __ldg(S + N_half + n0 + c2), u1 * __ldg(S + N_half + n0 + c2 + 1));
++                const float2 gf = __bfloat1622float2(gb);
++                const float2 uf = __bfloat1622float2(ub);
++                const float o0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
++                const float o1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
++                *reinterpret_cast<__nv_bfloat162*>(Y + (size_t)gr * N_half + n0 + c2) = __floats2bfloat162_rn(o0, o1);
++            }
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128) ergo_q8_tc_c128_silu_mul_np2_m32_bf16(
++    const __nv_bfloat16* x, const int8_t* w, const float* s, __nv_bfloat16* y, int M, int N_half, int K) {
++    q8_tc_c128_silu_mul_body<32, 2, 4>(x, w, s, y, M, N_half, K);
++}
++
+ // 12c. 128B-coalesced W4A16 Group-64 Symmetric INT4 (offset-8 uint4, 4.25 bpw) BF16 TensorCore GEMM + Dequant.
+ //      Used ONLY for lossless Ergo-dspark speculative drafter (2.0x faster at M=8..16, 222 GB/s cold DRAM!).
+ __device__ __forceinline__ uint32_t u4x2_to_bf16x2_fma(uint32_t byte_val, float sc, float /*bias*/) {
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 76feac7d..56e0f809 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -129,9 +129,12 @@ pub const Drafter = struct {
+     f_rope_cos_sin: cuda.Function,
+     f_qk_rope: cuda.Function,
+     f_qk_rope_fp8: cuda.Function,
++    f_qk_rope_s8_rot: cuda.Function,
+     f_attn_tc: cuda.Function,
+     f_attn_fp8_tc: cuda.Function,
++    f_attn_s8_tc: cuda.Function,
+     f_attn_merge: cuda.Function,
++    f_attn_merge_rot: cuda.Function,
+     f_sum_res_norm: cuda.Function,
+     f_silu_mul_fused: cuda.Function,
+     f_init_prev: cuda.Function,
+@@ -174,8 +177,9 @@ pub const Drafter = struct {
+     mask_emb: u64 = 0, // [H] F32
+     inv_freq: u64 = 0, // [64] F32
+ 
+-    // Per-layer BF16 or Scaled FP8 E4M3 KV ring: [slots, dr.ring, local_kv_heads, 128]
++    // Per-layer BF16, Scaled FP8 E4M3, or Hadamard-rotated S8 KV ring: [slots, dr.ring, local_kv_heads, 128]
+     fp8_kv: bool = false,
++    s8_kv: bool = false,
+     window: usize = WINDOW,
+     ring: usize = RING,
+     kc: [NUM_LAYERS]u64 = @splat(0),
+@@ -277,9 +281,12 @@ pub const Drafter = struct {
+             .f_rope_cos_sin = undefined,
+             .f_qk_rope = undefined,
+             .f_qk_rope_fp8 = undefined,
++            .f_qk_rope_s8_rot = undefined,
+             .f_attn_tc = undefined,
+             .f_attn_fp8_tc = undefined,
++            .f_attn_s8_tc = undefined,
+             .f_attn_merge = undefined,
++            .f_attn_merge_rot = undefined,
+             .f_sum_res_norm = undefined,
+             .f_silu_mul_fused = undefined,
+             .f_init_prev = undefined,
+@@ -306,6 +313,7 @@ pub const Drafter = struct {
+             .is_causal = envBoolDefault("TF_ERGO_DSPARK_CAUSAL", true),
+             .tap_shift = envIntDefault("TF_ERGO_DSPARK_TAP_SHIFT", 0),
+             .fp8_kv = envBoolDefault("TF_ERGO_DSPARK_FP8_KV", false),
++            .s8_kv = !envBoolDefault("TF_ERGO_DSPARK_FP8_KV", false) and envBoolDefault("TF_ERGO_DSPARK_S8_KV", true),
+             .no_graph = m.no_graph,
+         };
+         errdefer {
+@@ -320,9 +328,12 @@ pub const Drafter = struct {
+         dr.f_rope_cos_sin = try dr.mod.function("ergo_dspark_rope_cos_sin");
+         dr.f_qk_rope = try dr.mod.function("ergo_dspark_qk_rope_bf16");
+         dr.f_qk_rope_fp8 = try dr.mod.function("ergo_dspark_qk_rope_fp8");
++        dr.f_qk_rope_s8_rot = try dr.mod.function("ergo_dspark_qk_rope_s8_rot");
+         dr.f_attn_tc = try dr.mod.function("ergo_dspark_attn_bf16_tc");
+         dr.f_attn_fp8_tc = try dr.mod.function("ergo_dspark_attn_fp8_tc");
++        dr.f_attn_s8_tc = try dr.mod.function("ergo_dspark_attn_s8_tc");
+         dr.f_attn_merge = try dr.mod.function("ergo_dspark_attn_merge");
++        dr.f_attn_merge_rot = try dr.mod.function("ergo_dspark_attn_merge_rot");
+         dr.f_sum_res_norm = try dr.mod.function("ergo_dspark_sum_res_norm_bf16");
+         dr.f_silu_mul_fused = try dr.mod.function("ergo_dspark_silu_mul_fused_bf16");
+         dr.f_init_prev = try dr.mod.function("ergo_dspark_init_prev");
+@@ -547,14 +558,15 @@ pub const Drafter = struct {
+         }
+         dr.has_conf = (dr.conf_w != 0) and envBoolDefault("TF_ERGO_DSPARK_CONF", true);
+ 
+-        // Allocate BF16 or Scaled FP8 E4M3 KV ring: [slots, dr.ring, local_kv_heads, 128] per layer
+-        const req_win_i: i32 = envIntDefault("TF_ERGO_DSPARK_WINDOW", @intCast(WINDOW));
++        // Allocate BF16, Scaled FP8 E4M3, or Hadamard-rotated S8 KV ring (R43: 64K rotS8 default = 0.69 GiB = -30 MiB vs 32K BF16!)
++        const default_win: i32 = if (dr.s8_kv) 65536 else @intCast(WINDOW);
++        const req_win_i: i32 = envIntDefault("TF_ERGO_DSPARK_WINDOW", default_win);
+         const req_win: usize = @intCast(@max(4096, req_win_i));
+         const clamped_win: usize = @min(req_win, @max(4096, m.context));
+         dr.window = (clamped_win + 127) & ~@as(usize, 127);
+         dr.ring = dr.window + 5120; // >= window + MAX_ROWS (4096) + DRAFT_BLOCK (8)
+         const kv_before = dr.arena.total;
+-        if (dr.fp8_kv) {
++        if (dr.fp8_kv or dr.s8_kv) {
+             const kv_e_bytes = m.slots * dr.ring * local_kv;
+             const kv_s_bytes = m.slots * dr.ring * v.n_kv_heads * 4;
+             for (0..NUM_LAYERS) |li| {
+@@ -647,7 +659,7 @@ pub const Drafter = struct {
+                 @as(f64, @floatFromInt(dr.arena.total)) / (1 << 30),
+                 qlabel,
+                 @as(f64, @floatFromInt(dr.kv_bytes)) / (1 << 30),
+-                if (dr.fp8_kv) "FP8" else "BF16",
++                if (dr.s8_kv) "rotS8" else if (dr.fp8_kv) "FP8" else "BF16",
+                 dr.window,
+                 dr.ring,
+                 DRAFT_BLOCK,
+@@ -835,16 +847,18 @@ pub const Drafter = struct {
+             a.add(pos_buf + row_off * 4);
+             a.add(slot_buf + row_off * 4);
+             a.add(@as(u64, 0));
++            const byte_kv = dr.fp8_kv or dr.s8_kv;
+             a.add(dr.kc[li]);
+-            if (dr.fp8_kv) a.add(dr.ks[li]);
++            if (byte_kv) a.add(dr.ks[li]);
+             a.add(dr.vc[li]);
+-            if (dr.fp8_kv) a.add(dr.vs[li]);
++            if (byte_kv) a.add(dr.vs[li]);
+             a.add(ci(n_rows));
+             a.add(ci(0));
+             a.add(ci(v.n_kv_heads));
+             a.add(ci(dr.ring));
+             a.add(RMS_EPS);
+-            try cuda.launch.launch(if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(n_rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            const f_qk = if (dr.s8_kv) dr.f_qk_rope_s8_rot else if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope;
++            try cuda.launch.launch(f_qk, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(n_rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+         }
+     }
+ 
+@@ -909,16 +923,18 @@ pub const Drafter = struct {
+             a.add(pos_buf);
+             a.add(slot_buf);
+             a.add(@as(u64, 0));
++            const byte_kv = dr.fp8_kv or dr.s8_kv;
+             a.add(dr.kc[li]);
+-            if (dr.fp8_kv) a.add(dr.ks[li]);
++            if (byte_kv) a.add(dr.ks[li]);
+             a.add(dr.vc[li]);
+-            if (dr.fp8_kv) a.add(dr.vs[li]);
++            if (byte_kv) a.add(dr.vs[li]);
+             a.add(ci(rows));
+             a.add(ci(0));
+             a.add(ci(v.n_kv_heads));
+             a.add(ci(dr.ring));
+             a.add(RMS_EPS);
+-            try cuda.launch.launch(if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, wkv_s, &a);
++            const f_qk = if (dr.s8_kv) dr.f_qk_rope_s8_rot else if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope;
++            try cuda.launch.launch(f_qk, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, wkv_s, &a);
+         }
+     }
+ 
+@@ -940,7 +956,8 @@ pub const Drafter = struct {
+         const local_inter = INTER / world;
+         const K: usize = if (dr.is_causal) quantizeK(block_k) else DRAFT_BLOCK;
+         const n = S * K;
+-        const nch = attnNchOf(attn_bucket, S, @min(MAX_STREAMS, m.slots));
++        const raw_nch = attnNchOf(attn_bucket, S, @min(MAX_STREAMS, m.slots));
++        const nch = if (dr.s8_kv and raw_nch < 2) @as(usize, 2) else raw_nch;
+         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+ 
+         // 1. Anchor token embeddings (target sharded F32 tok_emb -> allGather/fused RoCE -> block [S * K, H])
+@@ -1021,24 +1038,27 @@ pub const Drafter = struct {
+                 a.add(dr.rpos);
+                 a.add(dr.rslot);
+                 a.add(dr.q_rot);
++                const byte_kv = dr.fp8_kv or dr.s8_kv;
+                 a.add(dr.kc[li]);
+-                if (dr.fp8_kv) a.add(dr.ks[li]);
++                if (byte_kv) a.add(dr.ks[li]);
+                 a.add(dr.vc[li]);
+-                if (dr.fp8_kv) a.add(dr.vs[li]);
++                if (byte_kv) a.add(dr.vs[li]);
+                 a.add(ci(n));
+                 a.add(ci(v.n_heads));
+                 a.add(ci(v.n_kv_heads));
+                 a.add(ci(dr.ring));
+                 a.add(RMS_EPS);
+-                try cuda.launch.launch(if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope, .{ .grid = .{ .x = u(v.n_heads + v.n_kv_heads), .y = u(n), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                const f_qk = if (dr.s8_kv) dr.f_qk_rope_s8_rot else if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope;
++                try cuda.launch.launch(f_qk, .{ .grid = .{ .x = u(v.n_heads + v.n_kv_heads), .y = u(n), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+             }
+             {
++                const byte_kv = dr.fp8_kv or dr.s8_kv;
+                 var a: Args = .{};
+                 a.add(dr.q_rot);
+                 a.add(dr.kc[li]);
+-                if (dr.fp8_kv) a.add(dr.ks[li]);
++                if (byte_kv) a.add(dr.ks[li]);
+                 a.add(dr.vc[li]);
+-                if (dr.fp8_kv) a.add(dr.vs[li]);
++                if (byte_kv) a.add(dr.vs[li]);
+                 a.add(dr.in_pos0);
+                 a.add(dr.in_slot);
+                 a.add(dr.attn_pout);
+@@ -1053,7 +1073,8 @@ pub const Drafter = struct {
+                 a.add(ci(nch));
+                 a.add(scale);
+                 a.add(ci(if (dr.is_causal) 1 else 0));
+-                try cuda.launch.launch(if (dr.fp8_kv) dr.f_attn_fp8_tc else dr.f_attn_tc, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(S), .z = u(nch) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                const f_attn = if (dr.s8_kv) dr.f_attn_s8_tc else if (dr.fp8_kv) dr.f_attn_fp8_tc else dr.f_attn_tc;
++                try cuda.launch.launch(f_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(S), .z = u(nch) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+             }
+             if (nch > 1) {
+                 var a: Args = .{};
+@@ -1064,7 +1085,7 @@ pub const Drafter = struct {
+                 a.add(ci(K));
+                 a.add(ci(v.n_heads));
+                 a.add(ci(nch));
+-                try cuda.launch.launch(dr.f_attn_merge, .{ .grid = .{ .x = u(n), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                try cuda.launch.launch(if (dr.s8_kv) dr.f_attn_merge_rot else dr.f_attn_merge, .{ .grid = .{ .x = u(n), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+             }
+             try m.runDense(s, dr.attn_out, L.o, dr.part_bf16, n, H, local_q, .bf16);
+             const can_fuse_dspark = world == 4 and m.roce_fuse and m.roce_fuse_dspark and
+@@ -1094,8 +1115,8 @@ pub const Drafter = struct {
+                 }
+             }
+ 
+-            // Fused SwiGLU MLP (R40: fused wgateup+SiLU directly into mlp_act for n<=16 -> 0 gateup_buf DRAM, 245-280 GB/s!)
+-            if (m.dspark_fused_silu and L.wgateup.is_q8 and !L.wgateup.is_q8_packed and n <= 16 and (H & 127) == 0) {
++            // Fused SwiGLU MLP (R40/R43: fused wgateup+SiLU directly into mlp_act for n<=32 -> 0 gateup_buf DRAM!)
++            if (m.dspark_fused_silu and L.wgateup.is_q8 and !L.wgateup.is_q8_packed and n <= 32 and (H & 127) == 0) {
+                 try m.runDenseSiluMul(s, dr.h_bf16, L.wgateup, dr.gateup_buf, dr.mlp_act, n, local_inter, H);
+             } else {
+                 try m.runDense(s, dr.h_bf16, L.wgateup, dr.gateup_buf, n, 2 * local_inter, H, .bf16);
+@@ -1732,7 +1753,7 @@ pub const Drafter = struct {
+         const v = dr.m.w.view;
+         const local_kv = v.n_kv_heads * dr.m.w.cfg.head_dim;
+         const n_pos = @min(at, dr.ring);
+-        if (dr.fp8_kv) {
++        if (dr.fp8_kv or dr.s8_kv) {
+             const slot_e = dr.ring * local_kv;
+             const copy_e = n_pos * local_kv;
+             const slot_s = dr.ring * v.n_kv_heads * 4;
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 2374fd2a..c6bfd2ec 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -385,6 +385,7 @@ pub const Model = struct {
+     f_q8_tc_c128_nt2_m8_bf16: cuda.Function,
+     f_q8_tc_c128_nt4_m16_bf16: cuda.Function,
+     f_q8_tc_c128_nt4_m32_bf16: cuda.Function,
++    f_q8_tc_c128_silu_mul_np2_m32_bf16: cuda.Function,
+     f_q8_deq_bf16: cuda.Function,
+     f_quant_bf16_to_s8: cuda.Function,
+     f_quant_bf16_to_s8_256: cuda.Function,
+@@ -556,9 +557,8 @@ pub const Model = struct {
+         m.dec_plan32 = envBoolDefault("TF_ERGO_DEC_PLAN32", false);
+         m.q8_tc_small = envBoolDefault("TF_ERGO_Q8_TC_SMALL", true);
+         m.q8_fast_dec = envBoolDefault("TF_ERGO_Q8_FAST_DEC", true);
+-        // R28: Projection-specific Q8 c128 bitmask (default 0x0A: c128 on wo M=7..16; R25 low-register
+-        // q8_tc_nt2_m8 on wqkv M=7..8 & q8_tc on sh12/sh16 wqkv & sh20..32 -> faster w7/w8/sh8!).
+-        m.q8_c128_mask = @intCast(envUsizeDefault("TF_ERGO_Q8_C128_MASK", 0x0A));
++        // R43: Projection-specific Q8 c128 bitmask (default 0x3A = 0x0A + 0x10 wqkv/L.down M17..32 + 0x20 wo/L.o M17..32; keeps s_aux_dec sh_up/sh_dn on low-reg q8_tc_m32!).
++        m.q8_c128_mask = @intCast(envUsizeDefault("TF_ERGO_Q8_C128_MASK", 0x3A));
+         m.roce_sum = envBoolDefault("TF_ERGO_ROCE_SUM", true);
+         m.roce_fuse = envBoolDefault("TF_ERGO_ROCE_FUSE", true);
+         m.roce_fuse_dspark = envBoolDefault("TF_ERGO_ROCE_FUSE_DSPARK", true);
+@@ -874,6 +874,7 @@ pub const Model = struct {
+         m.f_q8_tc_c128_nt2_m8_bf16 = try m.m_glue.function("ergo_q8_tc_c128_nt2_m8_bf16");
+         m.f_q8_tc_c128_nt4_m16_bf16 = try m.m_glue.function("ergo_q8_tc_c128_nt4_m16_bf16");
+         m.f_q8_tc_c128_nt4_m32_bf16 = try m.m_glue.function("ergo_q8_tc_c128_nt4_m32_bf16");
++        m.f_q8_tc_c128_silu_mul_np2_m32_bf16 = try m.m_glue.function("ergo_q8_tc_c128_silu_mul_np2_m32_bf16");
+         m.f_q8_deq_bf16 = try m.m_glue.function("ergo_q8_dequant_bf16");
+         m.f_quant_bf16_to_s8 = try m.m_glue.function("ergo_quant_bf16_to_s8");
+         m.f_quant_bf16_to_s8_256 = try m.m_glue.function("ergo_quant_bf16_to_s8_256");
+@@ -1116,7 +1117,7 @@ pub const Model = struct {
+         return m.runDenseActEx(s, x, mat, y, rows, n, k, out, false, true);
+     }
+ 
+-    // R40: Fused Q8 wgateup + SiLU(gate)*up for DSpark (BF16 bit-exact for M=1..8, W8A8 __dp4a for M=9..16; 0 B extra VRAM!)
++    // R40/R43: Fused Q8 wgateup + SiLU(gate)*up for DSpark (BF16 M=1..8, W8A8 __dp4a M=9..16, BF16 c128 TC M=17..32; 0 B extra VRAM!)
+     pub fn runDenseSiluMul(m: *Model, s: Stream, x: u64, mat: DenseMat, scratch: u64, y: u64, rows: usize, n_half: usize, k: usize) !void {
+         if (rows <= 8) {
+             var a: Args = .{};
+@@ -1131,6 +1132,18 @@ pub const Model = struct {
+             try cuda.launch.launch(f, .{ .grid = .{ .x = u(n_half), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+             return;
+         }
++        if (rows > 16) {
++            var a: Args = .{};
++            a.add(x);
++            a.add(mat.ptr);
++            a.add(mat.scale);
++            a.add(y);
++            a.add(ci(rows));
++            a.add(ci(n_half));
++            a.add(ci(k));
++            try cuda.launch.launch(m.f_q8_tc_c128_silu_mul_np2_m32_bf16, .{ .grid = .{ .x = u((n_half + 15) / 16), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++            return;
++        }
+         const xq_ptr = scratch;
+         const xsc_ptr = scratch + 262144; // safe inside 512 KiB gateup_buf (16 * 8192 = 128 KiB < 256 KiB)
+         {
+@@ -8353,7 +8366,7 @@ pub const Model = struct {
+         }
+         if (m.dr) |dr| {
+             desc.has_dspark = 1;
+-            desc.d_fp8 = if (dr.fp8_kv) 1 else 0;
++            desc.d_fp8 = if (dr.fp8_kv or dr.s8_kv) 1 else 0;
+             for (0..dspark.NUM_LAYERS) |li| {
+                 desc.d_kc[li] = dr.kc[li];
+                 desc.d_ks[li] = dr.ks[li];
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 2d05cd64..752e03cf 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -278,7 +278,7 @@ pub const Lanes = struct {
+             .plain_streams = 0,
+             .allocate_shared_drafts = drafting and l.alloc_shared_drafts,
+             .draft_probabilities = drafting and has_conf,
+-            .draft_kv = if (l.e.dr) |dr| .{ .bytes = dr.kv_bytes, .dtype = if (dr.fp8_kv) .fp8 else .bf16, .scope = .rank } else null,
++            .draft_kv = if (l.e.dr) |dr| .{ .bytes = dr.kv_bytes, .dtype = if (dr.fp8_kv or dr.s8_kv) .fp8 else .bf16, .scope = .rank } else null,
+             .speculate = drafting,
+             .speculate_early = false,
+             .draft_prior = if (drafting) &draft_prior else &.{},

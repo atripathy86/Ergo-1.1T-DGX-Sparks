@@ -1,0 +1,1971 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index dde313f9..6ccef514 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -1332,7 +1332,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_up_k4_fp8_
+ }
+ 
+ // Native FP8 EXL3 Prompt down_proj (K2=6, BM=64, BN=256 Direct FP8 e4m3 x e5m2, drop-in for 2-phase TPM=64, 0 spills):
+-template <bool USE_DYN_FLAG>
++template <bool USE_DYN_FLAG, bool TP4_QUARTER = false>
+ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm64_body(
+     const uint8_t* __restrict__ Xd_e5m2,
+     const uint64_t* __restrict__ Td,
+@@ -1344,7 +1344,9 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm64_body(
+     int K, int D,
+     const int* __restrict__ c_mb0_ptr,
+     uint32_t* __restrict__ done_cnt,
+-    uint32_t* __restrict__ ready_flag) {
++    uint32_t* __restrict__ ready_flag,
++    int q_rows = 0,
++    int m1_rows = 0) {
+     constexpr int K2 = 6, ST = 3;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = TPM * ERGO_BK;                    // 4096
+@@ -1483,6 +1485,21 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm64_body(
+         __syncthreads();
+         for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
+             const int p = rows_sh[hf * TPH + i];
++            size_t dst_row;
++            if constexpr (TP4_QUARTER) {
++                const int r = p >> 3;
++                const int k_slot = p & 7;
++                const int q = k_slot >> 1;
++                const int j = k_slot & 1;
++                if (m1_rows > 0 && r >= q_rows) {
++                    const int r1 = r - q_rows;
++                    dst_row = (size_t)q_rows * 8u + ((size_t)q * (size_t)m1_rows + (size_t)r1) * 2u + (size_t)j;
++                } else {
++                    dst_row = ((size_t)q * (size_t)q_rows + (size_t)r) * 2u + (size_t)j;
++                }
++            } else {
++                dst_row = (size_t)p;
++            }
+ #pragma unroll
+             for (int blk = 0; blk < 2; ++blk) {
+                 const int n = cb * 256 + blk * 128 + 4 * lane;
+@@ -1493,7 +1510,7 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm64_body(
+                 const half* svp = reinterpret_cast<const half*>(&sv);
+                 const __nv_bfloat162 o0 = __floats2bfloat162_rn(v[0] * HAD_SCALE * __half2float(svp[0]), v[1] * HAD_SCALE * __half2float(svp[1]));
+                 const __nv_bfloat162 o1 = __floats2bfloat162_rn(v[2] * HAD_SCALE * __half2float(svp[2]), v[3] * HAD_SCALE * __half2float(svp[3]));
+-                ergo_st_cs_u2(y + (size_t)p * D + n, make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)));
++                ergo_st_cs_u2(y + dst_row * (size_t)D + n, make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)));
+             }
+         }
+     }
+@@ -1524,7 +1541,23 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp
+     const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+     const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
+     const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag) {
+-    ergo_exl3_prompt_down_k6_fp8_bm64_body<true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag);
++    ergo_exl3_prompt_down_k6_fp8_bm64_body<true, false>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int q_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm64_body<false, true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, nullptr, nullptr, nullptr, q_rows, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_dyn_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
++    const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag,
++    int m0_rows, int m1_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm64_body<true, true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, m0_rows, m1_rows);
+ }
+ 
+ // Native FP8 EXL3 Prompt down_proj (K2=6, BM=128, BN=128 Coop double-buffered BBUF, 0 spills):
+@@ -1701,7 +1734,7 @@ __device__ __forceinline__ void ergo_prompt_dn_k6_kloop(
+     cp_wait<0>();
+ }
+ 
+-template <bool USE_DYN_FLAG>
++template <bool USE_DYN_FLAG, bool TP4_QUARTER = false>
+ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm128_body(
+     const uint8_t* __restrict__ Xd_e5m2,
+     const uint64_t* __restrict__ Td,
+@@ -1713,7 +1746,9 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm128_body(
+     int K, int D,
+     const int* __restrict__ c_mb0_ptr,
+     uint32_t* __restrict__ done_cnt,
+-    uint32_t* __restrict__ ready_flag) {
++    uint32_t* __restrict__ ready_flag,
++    int q_rows = 0,
++    int m1_rows = 0) {
+     constexpr int K2 = 6, BM = 128, BN = 128, BK = 64, KT = 4, ST = 3;
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     constexpr int X_BYTES = BM * BK;
+@@ -1803,12 +1838,27 @@ __device__ __forceinline__ void ergo_exl3_prompt_down_k6_fp8_bm128_body(
+         __syncthreads();
+         for (int i = warp; i < 64 && sl * 64 + i < cnt; i += 8) {
+             const int p = rows_sh[sl * 64 + i];
++            size_t dst_row;
++            if constexpr (TP4_QUARTER) {
++                const int r = p >> 3;
++                const int k_slot = p & 7;
++                const int q = k_slot >> 1;
++                const int j = k_slot & 1;
++                if (m1_rows > 0 && r >= q_rows) {
++                    const int r1 = r - q_rows;
++                    dst_row = (size_t)q_rows * 8u + ((size_t)q * (size_t)m1_rows + (size_t)r1) * 2u + (size_t)j;
++                } else {
++                    dst_row = ((size_t)q * (size_t)q_rows + (size_t)r) * 2u + (size_t)j;
++                }
++            } else {
++                dst_row = (size_t)p;
++            }
+             const float4 ev = *reinterpret_cast<const float4*>(&Ed[(size_t)i * ED_STRIDE + 4 * lane]);
+             float v[4] = {ev.x, ev.y, ev.z, ev.w};
+             fwht128(v, lane);
+             const __nv_bfloat162 o0 = __floats2bfloat162_rn(v[0] * svf[0], v[1] * svf[1]);
+             const __nv_bfloat162 o1 = __floats2bfloat162_rn(v[2] * svf[2], v[3] * svf[3]);
+-            ergo_st_cs_u2(y + (size_t)p * D + n, make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)));
++            ergo_st_cs_u2(y + dst_row * (size_t)D + n, make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)));
+         }
+     }
+ 
+@@ -1839,7 +1889,23 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp
+     const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+     const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
+     const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag) {
+-    ergo_exl3_prompt_down_k6_fp8_bm128_body<true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag);
++    ergo_exl3_prompt_down_k6_fp8_bm128_body<true, false>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int q_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm128_body<false, true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, nullptr, nullptr, nullptr, q_rows, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_dyn_bf16(
++    const uint8_t* __restrict__ Xd_e5m2, const uint64_t* __restrict__ Td,
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D,
++    const int* __restrict__ c_mb0_ptr, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag,
++    int m0_rows, int m1_rows) {
++    ergo_exl3_prompt_down_k6_fp8_bm128_body<true, true>(Xd_e5m2, Td, items, counts, members, svh_d, y, K, D, c_mb0_ptr, done_cnt, ready_flag, m0_rows, m1_rows);
+ }
+ 
+ // 1-block GPU flag waiter for single-launch dynamic-flag ex_dn (uses 1 of 96 CTA slots on s_aux -> deadlock-free, 6 regs, 0 spills!)
+@@ -1860,7 +1926,8 @@ extern "C" __global__ void __launch_bounds__(32) ergo_wait_flag_u32(const uint32
+ //   [c0..b):  Deferred Group 1 pure-MB1 tiles in REVERSE order (heaviest split experts FIRST -> L2 weight hit!)
+ //   [b..tot): Deferred Group 2 (pure-MB1-only experts, heavy-first)
+ // Resets done_cnt=0 / ready_flag=(c0==0 ? 1 : 0).
+-extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
++template <bool SPLIT_BOUNDARY>
++__device__ __forceinline__ void ergo_partition_items_dyn_128_body(
+     const int* __restrict__ items,
+     const int* __restrict__ counts,
+     const int* __restrict__ members,
+@@ -1874,6 +1941,15 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+     uint32_t* __restrict__ ready_flag) {
+     if (threadIdx.x != 0) return;
+     const int n = counts[0];
++    auto can_merge = [&](int k, int j, int first, int cnt) -> bool {
++        if (k + 1 >= j) return false;
++        const int next_first = items[3 * (k + 1) + 1];
++        if (next_first != first + cnt || cnt + items[3 * (k + 1) + 2] > 128) return false;
++        if constexpr (SPLIT_BOUNDARY) {
++            if ((members[first] < p_split) != (members[next_first] < p_split)) return false;
++        }
++        return true;
++    };
+     // Pass A: count Group 1 (split) and Group 2 (pure-MB1-only) pure-MB1 merged 128-tiles
+     int total_g1_mb1 = 0, total_g2_mb1 = 0;
+     {
+@@ -1886,7 +1962,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+             for (int k = i; k < j; ) {
+                 const int first = items[3 * k + 1];
+                 int cnt = items[3 * k + 2];
+-                if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                if (can_merge(k, j, first, cnt)) {
+                     cnt += items[3 * (k + 1) + 2];
+                     k += 2;
+                 } else {
+@@ -1919,7 +1995,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+             for (int k = i; k < j; ) {
+                 const int first = items[3 * k + 1];
+                 int cnt = items[3 * k + 2];
+-                if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                if (can_merge(k, j, first, cnt)) {
+                     cnt += items[3 * (k + 1) + 2];
+                     k += 2;
+                 } else {
+@@ -1933,7 +2009,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+                 for (int k = i; k < j; ) {
+                     const int first = items[3 * k + 1];
+                     int cnt = items[3 * k + 2];
+-                    if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                    if (can_merge(k, j, first, cnt)) {
+                         cnt += items[3 * (k + 1) + 2];
+                         k += 2;
+                     } else {
+@@ -1948,7 +2024,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+                 for (int k = i; k < j; ) {
+                     const int first = items[3 * k + 1];
+                     int cnt = items[3 * k + 2];
+-                    if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                    if (can_merge(k, j, first, cnt)) {
+                         cnt += items[3 * (k + 1) + 2];
+                         k += 2;
+                     } else {
+@@ -1979,7 +2055,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+             for (int k = i; k < j; ) {
+                 const int first = items[3 * k + 1];
+                 int cnt = items[3 * k + 2];
+-                if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                if (can_merge(k, j, first, cnt)) {
+                     cnt += items[3 * (k + 1) + 2];
+                     k += 2;
+                 } else {
+@@ -1993,7 +2069,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+                 for (int k = i; k < j; ) {
+                     const int first = items[3 * k + 1];
+                     int cnt = items[3 * k + 2];
+-                    if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                    if (can_merge(k, j, first, cnt)) {
+                         cnt += items[3 * (k + 1) + 2];
+                         k += 2;
+                     } else {
+@@ -2046,7 +2122,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+                 for (int k = i; k < j; ) {
+                     const int first = items[3 * k + 1];
+                     int cnt = items[3 * k + 2];
+-                    if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                    if (can_merge(k, j, first, cnt)) {
+                         cnt += items[3 * (k + 1) + 2];
+                         k += 2;
+                     } else {
+@@ -2060,7 +2136,7 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+                     for (int k = i; k < j; ) {
+                         const int first = items[3 * k + 1];
+                         int cnt = items[3 * k + 2];
+-                        if (k + 1 < j && items[3 * (k + 1) + 1] == first + cnt && cnt + items[3 * (k + 1) + 2] <= 128) {
++                        if (can_merge(k, j, first, cnt)) {
+                             cnt += items[3 * (k + 1) + 2];
+                             k += 2;
+                         } else {
+@@ -2085,6 +2161,20 @@ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
+     ready_flag[0] = (c0 == 0) ? 1u : 0u;
+ }
+ 
++extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128(
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    int p_split, int k_defer, int* __restrict__ items_out, int* __restrict__ defer_tmp,
++    int* __restrict__ cnt_out, int* __restrict__ c_mb0_out, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag) {
++    ergo_partition_items_dyn_128_body<false>(items, counts, members, p_split, k_defer, items_out, defer_tmp, cnt_out, c_mb0_out, done_cnt, ready_flag);
++}
++
++extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_128_split(
++    const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++    int p_split, int k_defer, int* __restrict__ items_out, int* __restrict__ defer_tmp,
++    int* __restrict__ cnt_out, int* __restrict__ c_mb0_out, uint32_t* __restrict__ done_cnt, uint32_t* __restrict__ ready_flag) {
++    ergo_partition_items_dyn_128_body<true>(items, counts, members, p_split, k_defer, items_out, defer_tmp, cnt_out, c_mb0_out, done_cnt, ready_flag);
++}
++
+ // 1-block dynamic-flag partitioner for BM=64 short/tail prefill (rows <= 1024): NO 128-merge, partitions 64-tiles
+ // into [0..c0) MB0+mixed and [c0..c_tot) pure-MB1 (resets done_cnt=0, ready_flag=(c0==0?1:0)).
+ extern "C" __global__ void __launch_bounds__(32) ergo_partition_items_dyn_64(
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index d9e2b3a3..c2ed586e 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -554,7 +554,7 @@ pub const Drafter = struct {
+         dr.kv_bytes = dr.arena.total - kv_before;
+ 
+         // Allocate scratch buffers sized to actual active slots (saves ~15 MiB VRAM when slots=4 < MAX_STREAMS=8!)
+-        const max_s = @min(MAX_STREAMS, m.slots);
++        const max_s: usize = @min(MAX_STREAMS, m.slots);
+         const max_draft_rows = max_s * DRAFT_BLOCK;
+         dr.tapbuf = try dr.arena.alloc(fwd.MAX_ROWS * NUM_TAPS * H * 2);
+         dr.rope_cs = try dr.arena.alloc(fwd.MAX_ROWS * 64 * 8);
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 54cea471..d44623f8 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -178,13 +178,18 @@ pub const Model = struct {
+     f_prompt_up_k4_fp8: cuda.Function,
+     f_prompt_dn_k6_fp8: cuda.Function,
+     f_prompt_dn_k6_fp8_bm64_dyn: cuda.Function,
++    f_prompt_dn_k6_fp8_bm64_tp4q: cuda.Function,
++    f_prompt_dn_k6_fp8_bm64_tp4q_dyn: cuda.Function,
+     f_prompt_dn_k6_fp8_bm128: cuda.Function,
+     f_prompt_dn_k6_fp8_bm128_dyn: cuda.Function,
++    f_prompt_dn_k6_fp8_bm128_tp4q: cuda.Function,
++    f_prompt_dn_k6_fp8_bm128_tp4q_dyn: cuda.Function,
+     f_wait_flag_u32: cuda.Function,
+     f_partition_2phase: cuda.Function,
+     f_partition_2phase_128: cuda.Function,
+     f_partition_dyn_64: cuda.Function,
+     f_partition_dyn_128: cuda.Function,
++    f_partition_dyn_128_split: cuda.Function,
+     f_exl3_r1_k4: cuda.Function,
+     f_exl3_r1_up_k4_fused: cuda.Function,
+     f_exl3_r1_dn_k6_fused: cuda.Function,
+@@ -429,7 +434,8 @@ pub const Model = struct {
+     dist_nuc_fast: bool = true,
+     attn_c1_nch64: bool = true,
+     decode_shared_ar_min_rows: usize = 2,
+-    tp4_prefill_roce_rs: bool = true,
++    tp4_prefill_roce_rs: bool = false,
++    tp4_pingpong: bool = false,
+     tp4_fuse_tail: bool = true,
+     tp4_fuse_max_rows: usize = 16,
+     tp4_pack_sh_max_rows: usize = 1,
+@@ -500,7 +506,8 @@ pub const Model = struct {
+         m.dist_nuc_fast = envBoolDefault("TF_ERGO_DIST_NUC_FAST", true);
+         m.attn_c1_nch64 = envBoolDefault("TF_ERGO_ATTN_C1_NCH64", true);
+         m.decode_shared_ar_min_rows = envUsizeDefault("TF_ERGO_DEC_SHARED_AR_ROWS", 2);
+-        m.tp4_prefill_roce_rs = envBoolDefault("TF_ERGO_TP4_PREFILL_ROCE_RS", true);
++        m.tp4_prefill_roce_rs = envBoolDefault("TF_ERGO_TP4_PREFILL_ROCE_RS", false);
++        m.tp4_pingpong = envBoolDefault("TF_ERGO_TP4_PINGPONG", true);
+         m.tp4_fuse_tail = envBoolDefault("TF_ERGO_TP4_FUSE_TAIL", true);
+         m.tp4_fuse_max_rows = envUsizeDefault("TF_ERGO_TP4_FUSE_MAX_ROWS", 16);
+         m.tp4_pack_sh_max_rows = envUsizeDefault("TF_ERGO_TP4_PACK_SH_MAX_ROWS", 1);
+@@ -538,13 +545,18 @@ pub const Model = struct {
+         m.f_prompt_up_k4_fp8 = try m.exl3_ex.mod.function("ergo_exl3_prompt_up_k4_fp8_bm128");
+         m.f_prompt_dn_k6_fp8 = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_e5m2_bf16");
+         m.f_prompt_dn_k6_fp8_bm64_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm64_bf16_dyn");
++        m.f_prompt_dn_k6_fp8_bm64_tp4q = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_bf16");
++        m.f_prompt_dn_k6_fp8_bm64_tp4q_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm64_tp4q_dyn_bf16");
+         m.f_prompt_dn_k6_fp8_bm128 = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_bf16");
+         m.f_prompt_dn_k6_fp8_bm128_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_bf16_dyn");
++        m.f_prompt_dn_k6_fp8_bm128_tp4q = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_bf16");
++        m.f_prompt_dn_k6_fp8_bm128_tp4q_dyn = try m.exl3_ex.mod.function("ergo_exl3_prompt_down_k6_fp8_bm128_tp4q_dyn_bf16");
+         m.f_wait_flag_u32 = try m.exl3_ex.mod.function("ergo_wait_flag_u32");
+         m.f_partition_2phase = try m.exl3_ex.mod.function("ergo_partition_items_2phase");
+         m.f_partition_2phase_128 = try m.exl3_ex.mod.function("ergo_partition_items_2phase_128");
+         m.f_partition_dyn_64 = try m.exl3_ex.mod.function("ergo_partition_items_dyn_64");
+         m.f_partition_dyn_128 = try m.exl3_ex.mod.function("ergo_partition_items_dyn_128");
++        m.f_partition_dyn_128_split = try m.exl3_ex.mod.function("ergo_partition_items_dyn_128_split");
+         m.f_exl3_r1_k4 = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_k4");
+         m.f_exl3_r1_up_k4_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_up_k4_fused");
+         m.f_exl3_r1_dn_k6_fused = try m.exl3_ex.mod.function("ergo_exl3_decode_r1_dn_k6_fused");
+@@ -1589,12 +1601,45 @@ pub const Model = struct {
+         const max_cr = @max(@as(usize, 1), rm.maxTp4RsRows(H));
+         var off: usize = 0;
+         while (off < rows) {
+-            const cr = @min(max_cr, rows - off);
++            const cr: usize = @min(max_cr, rows - off);
+             try rm.ergoTp4RsNorm(ey, exp_norm, pick, wts, out_partial, r_base + off, cr, H, eps, s.handle);
+             off += cr;
+         }
+     }
+ 
++    /// R34: Zero-copy in-place NCCL ReduceScatter + per-expert RMSNorm over direct quarter-transposed ey_tp4q[4, rows, 2, H].
++    fn runTp4NcclRsNormInPlace(
++        m: *Model,
++        s: Stream,
++        ey_tp4q: u64,
++        exp_norm: u64,
++        pick: u64,
++        wts: u64,
++        out_partial: u64,
++        rows: usize,
++    ) !void {
++        const H = m.w.cfg.hidden_size;
++        const top_k = m.w.cfg.top_k;
++        const eps = m.w.cfg.rms_eps;
++        const q_elems = rows * 2 * H;
++        const recv_q = ey_tp4q + m.w.rank * q_elems * 2;
++        try m.comm.?.reduceScatter(ey_tp4q, recv_q, q_elems, .bf16, .sum, s.handle);
++        {
++            var a: Args = .{};
++            a.add(recv_q);
++            a.add(exp_norm);
++            a.add(pick);
++            a.add(wts);
++            a.add(out_partial);
++            a.add(ci(rows));
++            a.add(ci(H));
++            a.add(ci(top_k));
++            a.add(ci(m.w.rank));
++            a.add(eps);
++            try cuda.launch.launch(m.f_exp_norm_sum_tp4_bf16, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++        }
++    }
++
+     fn runTp4NcclRsNorm(
+         m: *Model,
+         s: Stream,
+@@ -1609,10 +1654,11 @@ pub const Model = struct {
+         const top_k = m.w.cfg.top_k;
+         const eps = m.w.cfg.rms_eps;
+         // Reuse dead m.b.ffn_act (64 MiB): 384 rows -> 48 MiB packed send + 12 MiB reduced owned quarter = 60 MiB <= 64 MiB!
++        // Explicit `: usize` prevents Zig 0.17 narrowed u9 range type from overflowing `cr * 8` and `cr * 2`!
+         const max_chunk: usize = 384;
+         var r_off: usize = 0;
+         while (r_off < rows) {
+-            const cr = @min(max_chunk, rows - r_off);
++            const cr: usize = @min(max_chunk, rows - r_off);
+             const send_q = m.b.ffn_act;
+             const recv_q = m.b.ffn_act + cr * 8 * H * 2;
+             {
+@@ -1791,10 +1837,11 @@ pub const Model = struct {
+         const m0_pad: usize = (m0 + 3) & ~@as(usize, 3);
+         const m1_pad: usize = (m1 + 3) & ~@as(usize, 3);
+         const qkv_xq0_ptr = m.b.normed;
+-        const qkv_xq1_ptr = m.b.normed + m0_pad * H;
+-        const qkv_sc0_ptr = m.b.normed + (((m0_pad + m1_pad) * H + 255) & ~@as(usize, 255));
+-        const qkv_sc1_ptr = qkv_sc0_ptr + ((m0_pad * 4 + 255) & ~@as(usize, 255));
++        const qkv_sc0_ptr = m.b.normed + ((m0_pad * H + 255) & ~@as(usize, 255));
++        const qkv_xq1_ptr = m.b.normed + m0 * H * 2;
++        const qkv_sc1_ptr = qkv_xq1_ptr + ((m1_pad * H + 255) & ~@as(usize, 255));
+         var prev_mb1_pending: bool = false;
++        var prev_tp4_mb1_pending: bool = false;
+         var prev_li: usize = 0;
+         var mb0_is_s8: bool = false;
+         var mb1_is_s8: bool = false;
+@@ -1992,31 +2039,1205 @@ pub const Model = struct {
+                 // 4. ResNorm_A(MB1) + Dense_up/dn(MB1) (overlaps with AR(dense_down MB0)!) -> kick off AR(dense_down MB1) on s_aux
+                 try s.wait(m.ev_mb1_ar_done);
+                 {
+-                    var a: Args = .{};
+-                    a.add(m.b.recv + m0 * H * 2);
+-                    a.add(@as(u64, 0));
+-                    a.add(L.post_attention_norm);
+-                    a.add(L.post_attention_res_scale);
+-                    a.add(L.ffn_norm);
+-                    a.add(m.b.res + m0 * H * 4);
+-                    a.add(m.b.normed + m0 * H * 2);
+-                    a.add(ci(m1));
+-                    a.add(ci(H));
+-                    a.add(ci(0));
+-                    a.add(cfg.rms_eps);
+-                    try cuda.launch.launch(m.f_residual_norm_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    var a: Args = .{};
++                    a.add(m.b.recv + m0 * H * 2);
++                    a.add(@as(u64, 0));
++                    a.add(L.post_attention_norm);
++                    a.add(L.post_attention_res_scale);
++                    a.add(L.ffn_norm);
++                    a.add(m.b.res + m0 * H * 4);
++                    a.add(m.b.normed + m0 * H * 2);
++                    a.add(ci(m1));
++                    a.add(ci(H));
++                    a.add(ci(0));
++                    a.add(cfg.rms_eps);
++                    try cuda.launch.launch(m.f_residual_norm_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                }
++                try m.runW8A8Fused(s, m.b.normed + m0 * H * 2, L.dense_up, m.b.ffn_act, m1, v.dense_inter, H, true, w_deq_slot0);
++                if (do_prof) try pev[7].record(s);
++                try m.runW8A8Fused(s, m.b.ffn_act, L.dense_down, m.b.partial + m0 * H * 2, m1, H, v.dense_inter, false, w_deq_slot0);
++                if (do_prof) try pev[8].record(s);
++                try m.ev_fork.record(s);
++                try m.s_aux.wait(m.ev_fork);
++                try m.comm.?.allReduce(m.b.partial + m0 * H * 2, m.b.recv + m0 * H * 2, m1 * H, .bf16, .sum, m.s_aux.handle);
++                try m.ev_mb1_ar_done.record(m.s_aux);
++                if (do_prof) try pev[9].record(s);
++
++                // 5. ResNorm_F(MB0) + L0->L1 handoff (hides AR(dense_down MB1) behind L1 Attn(MB0)!)
++                const next_w8a8_qkv = blk: {
++                    if (!m.prefill_fused_s8 or li + 1 >= cfg.num_layers) break :blk false;
++                    const nL = m.w.layers[li + 1];
++                    if (!nL.is_moe) break :blk false;
++                    const n_up_ok = (nL.experts.uniform_up_k2 == 4 or nL.experts.uniform_up_k2 == 6 or nL.experts.uniform_up_k2 == 8);
++                    const n_dn_ok = (nL.experts.uniform_dn_k2 == 4 or nL.experts.uniform_dn_k2 == 6 or nL.experts.uniform_dn_k2 == 8);
++                    if (!n_up_ok or !n_dn_ok) break :blk false;
++                    break :blk m.canPrefillW8A8(nL.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
++                        m.canPrefillW8A8(nL.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024);
++                };
++                try s.wait(m.ev_ar_done);
++                if (next_w8a8_qkv) {
++                    var a: Args = .{};
++                    a.add(m.b.recv);
++                    a.add(@as(u64, 0));
++                    a.add(L.post_ffn_norm);
++                    a.add(L.post_ffn_res_scale);
++                    a.add(next_norm);
++                    a.add(m.b.res);
++                    a.add(qkv_xq0_ptr);
++                    a.add(qkv_sc0_ptr);
++                    a.add(ci(m0));
++                    a.add(ci(H));
++                    a.add(ci(0));
++                    a.add(ci(rows));
++                    a.add(cfg.rms_eps);
++                    try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    mb0_is_s8 = true;
++                } else {
++                    var a: Args = .{};
++                    a.add(m.b.recv);
++                    a.add(@as(u64, 0));
++                    a.add(L.post_ffn_norm);
++                    a.add(L.post_ffn_res_scale);
++                    a.add(next_norm);
++                    a.add(m.b.res);
++                    a.add(m.b.normed);
++                    a.add(ci(m0));
++                    a.add(ci(H));
++                    a.add(ci(0));
++                    a.add(ci(rows));
++                    a.add(cfg.rms_eps);
++                    try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                    mb0_is_s8 = false;
++                }
++                if (do_prof) try pev[10].record(s);
++                prev_mb1_pending = true;
++                prev_li = li;
++                prev_mb1_want_s8 = next_w8a8_qkv;
++                if (do_prof) {
++                    try pev[11].record(s);
++                    try pev[11].synchronize();
++                    for (0..11) |pi| pms[pi] += try pev[pi].elapsedMs(pev[pi + 1]);
++                }
++                continue;
++            }
++
++            // R34: Symmetric 2-Microbatch Causal Ping-Pong Pipeline for TP=4 MoE Prefill (0 B extra VRAM, ~98% wire utilization!):
++            //   Auto-gated to rows > 1536 (smaller prompts use Unsplit Dyn to read 1.25 GiB EXL3 weights once instead of twice).
++            //   Direct quarter-transposed ex_dn (TP4_QUARTER) + zero-copy in-place ncclReduceScatter on m.b.ey[4, m0/m1, 2, H].
++            //   Split-Attn/Split-wo (MB0a/MB0b, MB1a/MB1b) hides ALL AR(wo) stalls; AR(sh) queued right after Sh(MB0b/MB1b) before MoE!
++            const use_tp4_pingpong = can_mb_pipe and rows > 1536 and m1 > 0 and v.moe_tp4 and !m.tp4_prefill_roce_rs and m.tp4_pingpong and
++                L.is_moe and L.experts.shared_in and L.experts.uniform_up_k2 == 4 and L.experts.uniform_dn_k2 == 6 and
++                m.prefill_fp8_exl3 and m.prefill_fused_s8 and
++                m.canPrefillW8A8(L.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
++                m.canPrefillW8A8(L.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024) and
++                m.canW8A8Fused(L.wo, m0, H, local_q) and m.canW8A8Fused(L.wo, m1, H, local_q) and
++                m.canPrefillW8A8(L.shared_up_t, m0, v.shared_inter, H, 48 * 1024 * 1024) and
++                m.canPrefillW8A8(L.shared_up_t, m1, v.shared_inter, H, 48 * 1024 * 1024) and
++                m.canW8A8Fused(L.shared_down_t, m0, H, v.shared_inter) and
++                m.canW8A8Fused(L.shared_down_t, m1, H, v.shared_inter);
++            if (use_tp4_pingpong) {
++                const pslot = prefill_slot.?;
++                const win: usize = if (L.is_local) cfg.local_window else 0;
++                const xu_sc_ptr = m.b.xu + MAX_ROWS * H;
++                const ey_mb1_ptr = m.b.ey + m0 * top_k * H * 2;
++                const pick_mb1_ptr = m.b.pick + m0 * top_k * 4;
++                const wts_mb1_ptr = m.b.wts + m0 * top_k * 4;
++                const partial_mb1_ptr = m.b.partial + m0 * H * 2;
++                const recv_mb1_ptr = m.b.recv + m0 * H * 2;
++                const partial_sh0_ptr = m.b.partial + rows * H * 2;
++                const recv_sh0_ptr = m.b.recv + rows * H * 2;
++                const partial_sh1_ptr = m.b.partial + (rows + m0) * H * 2;
++                const recv_sh1_ptr = m.b.recv + (rows + m0) * H * 2;
++                if (do_prof) try pev[0].record(s);
++
++                // --- HALF-CYCLE A: Finish prev_li res_norm_f(MB0) (if from TP4 ping-pong) + Attn(li, MB0) + wo(li, MB0) ---
++                if (prev_tp4_mb1_pending) {
++                    const pL = m.w.layers[prev_li];
++                    const prev_tap: ?usize = if (m.dr) |dr| dr.tapIndex(prev_li) else null;
++                    try s.wait(m.ev_ar_done);
++                    if (prev_mb1_want_s8) {
++                        var a: Args = .{};
++                        a.add(m.b.recv);
++                        a.add(pL.shared_output_norm);
++                        a.add(pL.post_ffn_norm);
++                        a.add(pL.post_ffn_res_scale);
++                        a.add(L.attention_norm);
++                        a.add(m.b.res);
++                        a.add(qkv_xq0_ptr);
++                        a.add(qkv_sc0_ptr);
++                        if (prev_tap) |ti| {
++                            a.add(m.dr.?.tapbuf);
++                            a.add(ci(m0));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_tap_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m0));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
++                        mb0_is_s8 = true;
++                    } else {
++                        var a: Args = .{};
++                        a.add(m.b.recv);
++                        a.add(pL.shared_output_norm);
++                        a.add(pL.post_ffn_norm);
++                        a.add(pL.post_ffn_res_scale);
++                        a.add(L.attention_norm);
++                        a.add(m.b.res);
++                        a.add(m.b.normed);
++                        if (prev_tap) |ti| {
++                            a.add(m.dr.?.tapbuf);
++                            a.add(ci(m0));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_tap_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m0));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
++                        mb0_is_s8 = false;
++                    }
++                }
++                {
++                    const use_fused_qkv0 = m.canW8A8QkvFused(L.wqkv, m0, H);
++                    var xq_ptr: u64 = qkv_xq0_ptr;
++                    var sc_ptr: u64 = qkv_sc0_ptr;
++                    var yi_ptr: u64 = w_deq_slot0;
++                    if (!mb0_is_s8) {
++                        const xq_b = (m0_pad * H + 255) & ~@as(usize, 255);
++                        const sc_b = (m0_pad * 4 + 255) & ~@as(usize, 255);
++                        xq_ptr = w_deq_slot0;
++                        sc_ptr = xq_ptr + xq_b;
++                        yi_ptr = sc_ptr + sc_b;
++                        var qa: Args = .{};
++                        qa.add(m.b.normed);
++                        qa.add(xq_ptr);
++                        qa.add(sc_ptr);
++                        qa.add(ci(m0));
++                        qa.add(ci(H));
++                        try cuda.launch.launch(m.f_quant_bf16_to_s8, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &qa);
++                    }
++                    mb0_is_s8 = false;
++                    if (use_fused_qkv0) {
++                        const grid = ((m0 + 127) / 128) * (v.n_heads + 2 * v.n_kv_heads);
++                        var a: Args = .{};
++                        a.add(xq_ptr);
++                        a.add(sc_ptr);
++                        a.add(L.wqkv.ptr);
++                        a.add(L.wqkv.scale);
++                        a.add(L.q_norm);
++                        a.add(L.k_norm);
++                        a.add(m.b.rope_cs);
++                        a.add(m.b.pos);
++                        a.add(m.b.slot);
++                        a.add(m.b.q);
++                        a.add(kv.kc);
++                        a.add(kv.ks);
++                        a.add(kv.vc);
++                        a.add(kv.vs);
++                        a.add(ci(m0));
++                        a.add(ci(H));
++                        a.add(ci(v.n_heads));
++                        a.add(ci(v.n_kv_heads));
++                        a.add(ci(kv.cap));
++                        a.add(ci(kv.ring));
++                        a.add(ci(if (L.is_local) 1 else 0));
++                        a.add(if (L.is_local) @as(f32, 0.0) else qk_scale);
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_w8a8_fused_wqkv_qk_rope_kv_fp8, .{ .grid = .{ .x = u(grid), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    } else {
++                        try m.gemms.runInt8(s, xq_ptr, L.wqkv.ptr, yi_ptr, m0_pad, qkv_dim, H);
++                        var a: Args = .{};
++                        a.add(yi_ptr);
++                        a.add(sc_ptr);
++                        a.add(L.wqkv.scale);
++                        a.add(L.q_norm);
++                        a.add(L.k_norm);
++                        a.add(m.b.rope_cs);
++                        a.add(m.b.pos);
++                        a.add(m.b.slot);
++                        a.add(m.b.q);
++                        a.add(kv.kc);
++                        a.add(kv.ks);
++                        a.add(kv.vc);
++                        a.add(kv.vs);
++                        a.add(ci(m0));
++                        a.add(ci(v.n_heads));
++                        a.add(ci(v.n_kv_heads));
++                        a.add(ci(kv.cap));
++                        a.add(ci(kv.ring));
++                        a.add(ci(if (L.is_local) 1 else 0));
++                        a.add(if (L.is_local) @as(f32, 0.0) else qk_scale);
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_i32_qk_rope_kv, .{ .grid = .{ .x = u(v.n_heads + v.n_kv_heads), .y = u(m0), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++                }
++                const m0a: usize = ((m0 / 2) / 128) * 128;
++                const m0b: usize = m0 - m0a;
++                const can_split_wo0 = m0a >= 256 and m0b >= 256 and
++                    m.canW8A8Fused(L.wo, m0a, H, local_q) and m.canW8A8Fused(L.wo, m0b, H, local_q) and
++                    m.canPrefillW8A8(L.shared_up_t, m0a, v.shared_inter, H, 48 * 1024 * 1024) and
++                    m.canPrefillW8A8(L.shared_up_t, m0b, v.shared_inter, H, 48 * 1024 * 1024) and
++                    m.canW8A8Fused(L.shared_down_t, m0a, H, v.shared_inter) and
++                    m.canW8A8Fused(L.shared_down_t, m0b, H, v.shared_inter);
++                if (can_split_wo0) {
++                    const m0a_pad: usize = (m0a + 3) & ~@as(usize, 3);
++                    const m0b_pad: usize = (m0b + 3) & ~@as(usize, 3);
++                    // Sub-chunk MB0a: Attn(0..m0a) -> wo(0..m0a) -> kick AR(wo MB0a) on s_aux
++                    {
++                        const use_sk3a = !L.is_local and m.prefill_fp8_qk and !m.prefill_fp8_pv and m.prefill_attn_splitk and m.w.dense_q8 and m0a == 1024 and p0 >= 8192 and v.n_kv_heads == 2;
++                        if (use_sk3a) {
++                            const ny: usize = m0a / 16;
++                            const last_y: usize = 32;
++                            const last_rows: usize = last_y * 16;
++                            const sk_pout = m.b.w_deq + 128 * 1024 * 1024;
++                            const sk_pml = sk_pout + 3 * last_rows * v.n_heads * 128 * 4;
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(sk_pout);
++                            a.add(sk_pml);
++                            a.add(ci(pslot));
++                            a.add(ci(p0));
++                            a.add(ci(m0a));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(local_scale);
++                            a.add(ci(ny));
++                            a.add(ci(last_y));
++                            try cuda.launch.launch(m.f_attn_prefill_fp8_qk_splitk3, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(ny + 2 * last_y), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            var ma: Args = .{};
++                            ma.add(sk_pout);
++                            ma.add(sk_pml);
++                            ma.add(m.b.attn_out);
++                            ma.add(ci(last_rows));
++                            ma.add(ci(v.n_heads));
++                            try cuda.launch.launch(m.f_attn_prefill_splitk3_merge, .{ .grid = .{ .x = u(last_rows), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                        } else {
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(ci(pslot));
++                            a.add(ci(p0));
++                            a.add(ci(m0a));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(ci(kv.ring));
++                            a.add(ci(win));
++                            a.add(local_scale);
++                            try cuda.launch.launch(f_prefill_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u((m0a + 15) / 16), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                        }
++                    }
++                    try m.runW8A8Fused(s, m.b.attn_out, L.wo, m.b.partial, m0a, H, local_q, false, w_deq_slot1);
++                    try m.ev_fc0_done.record(s);
++                    try m.s_aux.wait(m.ev_fc0_done);
++                    try m.comm.?.allReduce(m.b.partial, m.b.recv, m0a * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_fc0_ag_done.record(m.s_aux);
++
++                    // Sub-chunk MB0b: Attn(m0a..m0) -> wo(m0a..m0) (overlaps AR(wo MB0a)!) -> kick AR(wo MB0b) + RS+norm+AR(prev MB1)
++                    {
++                        const q_b = m.b.q + m0a * local_q * 2;
++                        const ao_b = m.b.attn_out + m0a * local_q * 2;
++                        const use_sk3b = !L.is_local and m.prefill_fp8_qk and !m.prefill_fp8_pv and m.prefill_attn_splitk and m.w.dense_q8 and m0b == 1024 and (p0 + m0a) >= 8192 and v.n_kv_heads == 2;
++                        if (use_sk3b) {
++                            const ny: usize = m0b / 16;
++                            const last_y: usize = 32;
++                            const last_rows: usize = last_y * 16;
++                            const sk_pout = m.b.w_deq + 128 * 1024 * 1024;
++                            const sk_pml = sk_pout + 3 * last_rows * v.n_heads * 128 * 4;
++                            var a: Args = .{};
++                            a.add(q_b);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(ao_b);
++                            a.add(sk_pout);
++                            a.add(sk_pml);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0a));
++                            a.add(ci(m0b));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(local_scale);
++                            a.add(ci(ny));
++                            a.add(ci(last_y));
++                            try cuda.launch.launch(m.f_attn_prefill_fp8_qk_splitk3, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(ny + 2 * last_y), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            var ma: Args = .{};
++                            ma.add(sk_pout);
++                            ma.add(sk_pml);
++                            ma.add(ao_b);
++                            ma.add(ci(last_rows));
++                            ma.add(ci(v.n_heads));
++                            try cuda.launch.launch(m.f_attn_prefill_splitk3_merge, .{ .grid = .{ .x = u(last_rows), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                        } else {
++                            var a: Args = .{};
++                            a.add(q_b);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(ao_b);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0a));
++                            a.add(ci(m0b));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(ci(kv.ring));
++                            a.add(ci(win));
++                            a.add(local_scale);
++                            try cuda.launch.launch(f_prefill_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u((m0b + 15) / 16), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                        }
++                    }
++                    try m.runW8A8Fused(s, m.b.attn_out + m0a * local_q * 2, L.wo, m.b.partial + m0a * H * 2, m0b, H, local_q, false, w_deq_slot1);
++                    try m.ev_ar_start.record(s);
++                    if (do_prof) try pev[1].record(s);
++
++                    try m.s_aux.wait(m.ev_ar_start);
++                    try m.comm.?.allReduce(m.b.partial + m0a * H * 2, m.b.recv + m0a * H * 2, m0b * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_ar_done.record(m.s_aux);
++                    if (prev_tp4_mb1_pending) {
++                        const pL = m.w.layers[prev_li];
++                        try m.runTp4NcclRsNormInPlace(m.s_aux, ey_mb1_ptr, pL.expert_output_norm, pick_mb1_ptr, wts_mb1_ptr, partial_mb1_ptr, m1);
++                        try m.comm.?.allReduce(partial_mb1_ptr, recv_mb1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
++                        try m.ev_mb1_ar_done.record(m.s_aux);
++                    }
++
++                    // res_norm_a + Sh + Rtr for MB0a (overlaps AR(wo MB0b)!)
++                    try s.wait(m.ev_fc0_ag_done);
++                    if (do_prof) try pev[2].record(s);
++                    {
++                        const sh_xq_ba = (m0a_pad * H + 255) & ~@as(usize, 255);
++                        const sh_sc_ba = (m0a_pad * 4 + 255) & ~@as(usize, 255);
++                        var a: Args = .{};
++                        a.add(m.b.recv);
++                        a.add(L.post_attention_norm);
++                        a.add(L.post_attention_res_scale);
++                        a.add(L.ffn_norm);
++                        a.add(L.experts.suh_up);
++                        a.add(m.b.res);
++                        a.add(m.b.normed);
++                        a.add(m.b.xu);
++                        a.add(xu_sc_ptr);
++                        a.add(w_deq_slot0);
++                        a.add(w_deq_slot0 + sh_xq_ba);
++                        a.add(ci(m0a));
++                        a.add(ci(H));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_rot_fp8_s8_bf16, .{ .grid = .{ .x = u(m0a), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        try m.runPrefillW8A8PreQuantS8(s, w_deq_slot0, w_deq_slot0 + sh_xq_ba, w_deq_slot0 + sh_xq_ba + sh_sc_ba, L.shared_up_t, m.b.ffn_act, w_deq_slot1, m0a, v.shared_inter, H);
++                        try m.runW8A8FusedPreQuant(s, m.b.ffn_act, w_deq_slot1, L.shared_down_t, partial_sh0_ptr, m0a, H, v.shared_inter, false);
++                    }
++                    {
++                        try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0a, cfg.num_experts, H, .f32);
++                        var a: Args = .{};
++                        a.add(m.b.router_logits);
++                        a.add(L.router_bias);
++                        a.add(m.b.pick);
++                        a.add(m.b.wts);
++                        a.add(ci(m0a));
++                        a.add(ci(cfg.num_experts));
++                        a.add(ci(top_k));
++                        a.add(ci(exp_base));
++                        a.add(ci(v.local_experts));
++                        a.add(cfg.routed_scaling_factor);
++                        try cuda.launch.launch(m.f_router, .{ .grid = .{ .x = u((m0a + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++
++                    // res_norm_a + Sh + Rtr for MB0b (overlaps head of RS+norm+AR(prev MB1)!)
++                    try s.wait(m.ev_ar_done);
++                    {
++                        const sh_xq_bb = (m0b_pad * H + 255) & ~@as(usize, 255);
++                        const sh_sc_bb = (m0b_pad * 4 + 255) & ~@as(usize, 255);
++                        var a: Args = .{};
++                        a.add(m.b.recv + m0a * H * 2);
++                        a.add(L.post_attention_norm);
++                        a.add(L.post_attention_res_scale);
++                        a.add(L.ffn_norm);
++                        a.add(L.experts.suh_up);
++                        a.add(m.b.res + m0a * H * 4);
++                        a.add(m.b.normed + m0a * H * 2);
++                        a.add(m.b.xu + m0a * H);
++                        a.add(xu_sc_ptr + m0a * 4);
++                        a.add(w_deq_slot0);
++                        a.add(w_deq_slot0 + sh_xq_bb);
++                        a.add(ci(m0b));
++                        a.add(ci(H));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_rot_fp8_s8_bf16, .{ .grid = .{ .x = u(m0b), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        try m.runPrefillW8A8PreQuantS8(s, w_deq_slot0, w_deq_slot0 + sh_xq_bb, w_deq_slot0 + sh_xq_bb + sh_sc_bb, L.shared_up_t, m.b.ffn_act, w_deq_slot1, m0b, v.shared_inter, H);
++                        try m.runW8A8FusedPreQuant(s, m.b.ffn_act, w_deq_slot1, L.shared_down_t, partial_sh0_ptr + m0a * H * 2, m0b, H, v.shared_inter, false);
++                    }
++                    // Queue AR(sh li, MB0) IMMEDIATELY after Sh(MB0b) so s_aux never waits on MoE(MB0)!
++                    try m.ev_fork.record(s);
++                    try m.s_aux.wait(m.ev_fork);
++                    try m.comm.?.allReduce(partial_sh0_ptr, recv_sh0_ptr, m0 * H, .bf16, .sum, m.s_aux.handle);
++                    if (do_prof) try pev[3].record(s);
++                    {
++                        try m.gemms.run(s, m.b.normed + m0a * H * 2, L.gate_kernel_t, m.b.router_logits, m0b, cfg.num_experts, H, .f32);
++                        var a: Args = .{};
++                        a.add(m.b.router_logits);
++                        a.add(L.router_bias);
++                        a.add(m.b.pick + m0a * top_k * 4);
++                        a.add(m.b.wts + m0a * top_k * 4);
++                        a.add(ci(m0b));
++                        a.add(ci(cfg.num_experts));
++                        a.add(ci(top_k));
++                        a.add(ci(exp_base));
++                        a.add(ci(v.local_experts));
++                        a.add(cfg.routed_scaling_factor);
++                        try cuda.launch.launch(m.f_router, .{ .grid = .{ .x = u((m0b + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++                } else {
++                    {
++                        const use_sk3 = !L.is_local and m.prefill_fp8_qk and !m.prefill_fp8_pv and m.prefill_attn_splitk and m.w.dense_q8 and m0 == 2048 and p0 >= 8192 and v.n_kv_heads == 2;
++                        if (use_sk3) {
++                            const ny: usize = m0 / 16;
++                            const last_y: usize = 32;
++                            const last_rows: usize = last_y * 16;
++                            const sk_pout = m.b.w_deq + 128 * 1024 * 1024;
++                            const sk_pml = sk_pout + 3 * last_rows * v.n_heads * 128 * 4;
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(sk_pout);
++                            a.add(sk_pml);
++                            a.add(ci(pslot));
++                            a.add(ci(p0));
++                            a.add(ci(m0));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(local_scale);
++                            a.add(ci(ny));
++                            a.add(ci(last_y));
++                            try cuda.launch.launch(m.f_attn_prefill_fp8_qk_splitk3, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(ny + 2 * last_y), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            var ma: Args = .{};
++                            ma.add(sk_pout);
++                            ma.add(sk_pml);
++                            ma.add(m.b.attn_out);
++                            ma.add(ci(last_rows));
++                            ma.add(ci(v.n_heads));
++                            try cuda.launch.launch(m.f_attn_prefill_splitk3_merge, .{ .grid = .{ .x = u(last_rows), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                        } else {
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(ci(pslot));
++                            a.add(ci(p0));
++                            a.add(ci(m0));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(ci(kv.ring));
++                            a.add(ci(win));
++                            a.add(local_scale);
++                            try cuda.launch.launch(f_prefill_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u((m0 + 15) / 16), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                        }
++                    }
++                    try m.runW8A8Fused(s, m.b.attn_out, L.wo, m.b.partial, m0, H, local_q, false, w_deq_slot1);
++                    try m.ev_ar_start.record(s);
++                    if (do_prof) try pev[1].record(s);
++
++                    // Priority on s_aux: AR(wo li, MB0) FIRST -> ev_ar_done, THEN RS+norm+AR(prev_li, MB1) -> ev_mb1_ar_done!
++                    try m.s_aux.wait(m.ev_ar_start);
++                    try m.comm.?.allReduce(m.b.partial, m.b.recv, m0 * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_ar_done.record(m.s_aux);
++                    if (prev_tp4_mb1_pending) {
++                        const pL = m.w.layers[prev_li];
++                        try m.runTp4NcclRsNormInPlace(m.s_aux, ey_mb1_ptr, pL.expert_output_norm, pick_mb1_ptr, wts_mb1_ptr, partial_mb1_ptr, m1);
++                        try m.comm.?.allReduce(partial_mb1_ptr, recv_mb1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
++                        try m.ev_mb1_ar_done.record(m.s_aux);
++                    }
++
++                    // --- MB0 FFN (res_norm_a + Shared + Router + MoE) on s: 100% overlapped behind RS+AR(prev_li, MB1) on s_aux! ---
++                    try s.wait(m.ev_ar_done);
++                    if (do_prof) try pev[2].record(s);
++                    {
++                        const sh_xq_b0 = (m0_pad * H + 255) & ~@as(usize, 255);
++                        const sh_sc_b0 = (m0_pad * 4 + 255) & ~@as(usize, 255);
++                        var a: Args = .{};
++                        a.add(m.b.recv);
++                        a.add(L.post_attention_norm);
++                        a.add(L.post_attention_res_scale);
++                        a.add(L.ffn_norm);
++                        a.add(L.experts.suh_up);
++                        a.add(m.b.res);
++                        a.add(m.b.normed);
++                        a.add(m.b.xu);
++                        a.add(xu_sc_ptr);
++                        a.add(w_deq_slot0);
++                        a.add(w_deq_slot0 + sh_xq_b0);
++                        a.add(ci(m0));
++                        a.add(ci(H));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_rot_fp8_s8_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++
++                        try m.runPrefillW8A8PreQuantS8(s, w_deq_slot0, w_deq_slot0 + sh_xq_b0, w_deq_slot0 + sh_xq_b0 + sh_sc_b0, L.shared_up_t, m.b.ffn_act, w_deq_slot1, m0, v.shared_inter, H);
++                        try m.runW8A8FusedPreQuant(s, m.b.ffn_act, w_deq_slot1, L.shared_down_t, partial_sh0_ptr, m0, H, v.shared_inter, false);
++                    }
++                    try m.ev_fork.record(s);
++                    try m.s_aux.wait(m.ev_fork);
++                    try m.comm.?.allReduce(partial_sh0_ptr, recv_sh0_ptr, m0 * H, .bf16, .sum, m.s_aux.handle);
++                    if (do_prof) try pev[3].record(s);
++                    {
++                        try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0, cfg.num_experts, H, .f32);
++                        var a: Args = .{};
++                        a.add(m.b.router_logits);
++                        a.add(L.router_bias);
++                        a.add(m.b.pick);
++                        a.add(m.b.wts);
++                        a.add(ci(m0));
++                        a.add(ci(cfg.num_experts));
++                        a.add(ci(top_k));
++                        a.add(ci(exp_base));
++                        a.add(ci(v.local_experts));
++                        a.add(cfg.routed_scaling_factor);
++                        try cuda.launch.launch(m.f_router, .{ .grid = .{ .x = u((m0 + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++                }
++                {
++                    const P0 = m0 * top_k;
++                    try m.g_router.route(s, m.b.pick, P0, v.local_experts, 64, m.p_plan);
++                    const items0_64 = cuda.grouped.maxItems(P0, v.local_experts, 64);
++                    const items0_128 = cuda.grouped.maxItems(P0, v.local_experts, 128);
++                    const it128_stride = (items0_64 * 3 * 4 + 255) & ~@as(usize, 255);
++                    const items128_ptr = m.p_plan.rank;
++                    const cnt128_ptr = items128_ptr + it128_stride;
++                    {
++                        var ma: Args = .{};
++                        ma.add(m.p_plan.items);
++                        ma.add(m.p_plan.counts);
++                        ma.add(items128_ptr);
++                        ma.add(cnt128_ptr);
++                        try cuda.launch.launch(m.f_merge_items_128, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                    }
++                    {
++                        var a: Args = .{};
++                        a.add(m.b.xu);
++                        a.add(xu_sc_ptr);
++                        a.add(L.experts.up_ptrs);
++                        a.add(items128_ptr);
++                        a.add(cnt128_ptr);
++                        a.add(m.p_plan.members);
++                        a.add(L.experts.svh_up);
++                        a.add(L.experts.suh_dn);
++                        a.add(m.b.xd);
++                        a.add(ci(H));
++                        a.add(ci(I));
++                        a.add(ci(top_k));
++                        try cuda.launch.launch(m.f_prompt_up_k4_fp8, .{ .grid = .{ .x = u(I / 128), .y = u(items0_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    }
++                    if (do_prof) try pev[4].record(s);
++                    if (m0 < 1536) {
++                        var a: Args = .{};
++                        a.add(m.b.xd);
++                        a.add(L.experts.dn_ptrs);
++                        a.add(m.p_plan.items);
++                        a.add(m.p_plan.counts);
++                        a.add(m.p_plan.members);
++                        a.add(L.experts.svh_dn);
++                        a.add(m.b.ey);
++                        a.add(ci(I));
++                        a.add(ci(H));
++                        a.add(ci(m0));
++                        try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm64_tp4q, .{ .grid = .{ .x = u(H / 256), .y = u(items0_64), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    } else {
++                        var a: Args = .{};
++                        a.add(m.b.xd);
++                        a.add(L.experts.dn_ptrs);
++                        a.add(items128_ptr);
++                        a.add(cnt128_ptr);
++                        a.add(m.p_plan.members);
++                        a.add(L.experts.svh_dn);
++                        a.add(m.b.ey);
++                        a.add(ci(I));
++                        a.add(ci(H));
++                        a.add(ci(m0));
++                        try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm128_tp4q, .{ .grid = .{ .x = u(H / 128), .y = u(items0_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    }
++                }
++                if (do_prof) try pev[5].record(s);
++
++                // --- HALF-CYCLE B: Finish prev_li res_norm_f(MB1) + Attn(li, MB1) + wo(li, MB1) (overlaps AR(sh li, MB0)!) ---
++                if (prev_mb1_pending) {
++                    const pL = m.w.layers[prev_li];
++                    const prev_tap: ?usize = if (m.dr) |dr| dr.tapIndex(prev_li) else null;
++                    const prev_has_sh: usize = if (pL.is_moe) 1 else 0;
++                    const prev_sh_norm: u64 = if (pL.is_moe) pL.shared_output_norm else 0;
++                    try s.wait(m.ev_mb1_ar_done);
++                    if (prev_mb1_want_s8) {
++                        var a: Args = .{};
++                        a.add(recv_mb1_ptr);
++                        a.add(prev_sh_norm);
++                        a.add(pL.post_ffn_norm);
++                        a.add(pL.post_ffn_res_scale);
++                        a.add(L.attention_norm);
++                        a.add(m.b.res + m0 * H * 4);
++                        a.add(qkv_xq1_ptr);
++                        a.add(qkv_sc1_ptr);
++                        if (prev_tap) |ti| {
++                            a.add(m.dr.?.tapbuf + m0 * dspark.NUM_TAPS * H * 2);
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(prev_has_sh));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_tap_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(prev_has_sh));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
++                        mb1_is_s8 = true;
++                    } else {
++                        var a: Args = .{};
++                        a.add(recv_mb1_ptr);
++                        a.add(prev_sh_norm);
++                        a.add(pL.post_ffn_norm);
++                        a.add(pL.post_ffn_res_scale);
++                        a.add(L.attention_norm);
++                        a.add(m.b.res + m0 * H * 4);
++                        a.add(m.b.normed + m0 * H * 2);
++                        if (prev_tap) |ti| {
++                            a.add(m.dr.?.tapbuf + m0 * dspark.NUM_TAPS * H * 2);
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(prev_has_sh));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_tap_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(prev_has_sh));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
++                        mb1_is_s8 = false;
++                    }
++                    if (prev_tap) |ti| {
++                        if (ti + 1 == dspark.NUM_TAPS) pending_dr_record = true;
++                    }
++                    prev_mb1_pending = false;
++                    prev_tp4_mb1_pending = false;
++                }
++                {
++                    const use_fused_qkv1 = m.canW8A8QkvFused(L.wqkv, m1, H);
++                    var xq_ptr: u64 = qkv_xq1_ptr;
++                    var sc_ptr: u64 = qkv_sc1_ptr;
++                    var yi_ptr: u64 = w_deq_slot0;
++                    if (!mb1_is_s8) {
++                        const xq_b = (m1_pad * H + 255) & ~@as(usize, 255);
++                        const sc_b = (m1_pad * 4 + 255) & ~@as(usize, 255);
++                        xq_ptr = w_deq_slot0;
++                        sc_ptr = xq_ptr + xq_b;
++                        yi_ptr = sc_ptr + sc_b;
++                        var qa: Args = .{};
++                        qa.add(m.b.normed + m0 * H * 2);
++                        qa.add(xq_ptr);
++                        qa.add(sc_ptr);
++                        qa.add(ci(m1));
++                        qa.add(ci(H));
++                        try cuda.launch.launch(m.f_quant_bf16_to_s8, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &qa);
++                    }
++                    mb1_is_s8 = false;
++                    if (use_fused_qkv1) {
++                        const grid = ((m1 + 127) / 128) * (v.n_heads + 2 * v.n_kv_heads);
++                        var a: Args = .{};
++                        a.add(xq_ptr);
++                        a.add(sc_ptr);
++                        a.add(L.wqkv.ptr);
++                        a.add(L.wqkv.scale);
++                        a.add(L.q_norm);
++                        a.add(L.k_norm);
++                        a.add(m.b.rope_cs + m0 * 64 * 8);
++                        a.add(m.b.pos + m0 * 4);
++                        a.add(m.b.slot + m0 * 4);
++                        a.add(m.b.q);
++                        a.add(kv.kc);
++                        a.add(kv.ks);
++                        a.add(kv.vc);
++                        a.add(kv.vs);
++                        a.add(ci(m1));
++                        a.add(ci(H));
++                        a.add(ci(v.n_heads));
++                        a.add(ci(v.n_kv_heads));
++                        a.add(ci(kv.cap));
++                        a.add(ci(kv.ring));
++                        a.add(ci(if (L.is_local) 1 else 0));
++                        a.add(if (L.is_local) @as(f32, 0.0) else qk_scale);
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_w8a8_fused_wqkv_qk_rope_kv_fp8, .{ .grid = .{ .x = u(grid), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    } else {
++                        try m.gemms.runInt8(s, xq_ptr, L.wqkv.ptr, yi_ptr, m1_pad, qkv_dim, H);
++                        var a: Args = .{};
++                        a.add(yi_ptr);
++                        a.add(sc_ptr);
++                        a.add(L.wqkv.scale);
++                        a.add(L.q_norm);
++                        a.add(L.k_norm);
++                        a.add(m.b.rope_cs + m0 * 64 * 8);
++                        a.add(m.b.pos + m0 * 4);
++                        a.add(m.b.slot + m0 * 4);
++                        a.add(m.b.q);
++                        a.add(kv.kc);
++                        a.add(kv.ks);
++                        a.add(kv.vc);
++                        a.add(kv.vs);
++                        a.add(ci(m1));
++                        a.add(ci(v.n_heads));
++                        a.add(ci(v.n_kv_heads));
++                        a.add(ci(kv.cap));
++                        a.add(ci(kv.ring));
++                        a.add(ci(if (L.is_local) 1 else 0));
++                        a.add(if (L.is_local) @as(f32, 0.0) else qk_scale);
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_i32_qk_rope_kv, .{ .grid = .{ .x = u(v.n_heads + v.n_kv_heads), .y = u(m1), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++                }
++                const m1a: usize = ((m1 / 2) / 128) * 128;
++                const m1b: usize = m1 - m1a;
++                const can_split_wo1 = m1a >= 256 and m1b >= 256 and
++                    m.canW8A8Fused(L.wo, m1a, H, local_q) and m.canW8A8Fused(L.wo, m1b, H, local_q) and
++                    m.canPrefillW8A8(L.shared_up_t, m1a, v.shared_inter, H, 48 * 1024 * 1024) and
++                    m.canPrefillW8A8(L.shared_up_t, m1b, v.shared_inter, H, 48 * 1024 * 1024) and
++                    m.canW8A8Fused(L.shared_down_t, m1a, H, v.shared_inter) and
++                    m.canW8A8Fused(L.shared_down_t, m1b, H, v.shared_inter);
++                if (can_split_wo1) {
++                    const m1a_pad: usize = (m1a + 3) & ~@as(usize, 3);
++                    const m1b_pad: usize = (m1b + 3) & ~@as(usize, 3);
++                    // Sub-chunk MB1a: Attn(m0..m0+m1a) -> wo(m1a) -> kick AR(wo MB1a) on s_aux
++                    {
++                        const use_sk3a = !L.is_local and m.prefill_fp8_qk and !m.prefill_fp8_pv and m.prefill_attn_splitk and m.w.dense_q8 and m1a == 1024 and (p0 + m0) >= 8192 and v.n_kv_heads == 2;
++                        if (use_sk3a) {
++                            const ny: usize = m1a / 16;
++                            const last_y: usize = 32;
++                            const last_rows: usize = last_y * 16;
++                            const sk_pout = m.b.w_deq + 128 * 1024 * 1024;
++                            const sk_pml = sk_pout + 3 * last_rows * v.n_heads * 128 * 4;
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(sk_pout);
++                            a.add(sk_pml);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0));
++                            a.add(ci(m1a));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(local_scale);
++                            a.add(ci(ny));
++                            a.add(ci(last_y));
++                            try cuda.launch.launch(m.f_attn_prefill_fp8_qk_splitk3, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(ny + 2 * last_y), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            var ma: Args = .{};
++                            ma.add(sk_pout);
++                            ma.add(sk_pml);
++                            ma.add(m.b.attn_out);
++                            ma.add(ci(last_rows));
++                            ma.add(ci(v.n_heads));
++                            try cuda.launch.launch(m.f_attn_prefill_splitk3_merge, .{ .grid = .{ .x = u(last_rows), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                        } else {
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0));
++                            a.add(ci(m1a));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(ci(kv.ring));
++                            a.add(ci(win));
++                            a.add(local_scale);
++                            try cuda.launch.launch(f_prefill_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u((m1a + 15) / 16), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                        }
++                    }
++                    try m.runW8A8Fused(s, m.b.attn_out, L.wo, partial_mb1_ptr, m1a, H, local_q, false, w_deq_slot1);
++                    try m.ev_fc1_done.record(s);
++                    try m.s_aux.wait(m.ev_fc1_done);
++                    try m.comm.?.allReduce(partial_mb1_ptr, recv_mb1_ptr, m1a * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_fc1_ag_done.record(m.s_aux);
++
++                    // Sub-chunk MB1b: Attn(m0+m1a..rows) -> wo(m1b) (overlaps AR(wo MB1a)!) -> kick AR(wo MB1b) + RS+norm+AR(cur MB0)
++                    {
++                        const q_b = m.b.q + m1a * local_q * 2;
++                        const ao_b = m.b.attn_out + m1a * local_q * 2;
++                        const use_sk3b = !L.is_local and m.prefill_fp8_qk and !m.prefill_fp8_pv and m.prefill_attn_splitk and m.w.dense_q8 and m1b == 1024 and (p0 + m0 + m1a) >= 8192 and v.n_kv_heads == 2;
++                        if (use_sk3b) {
++                            const ny: usize = m1b / 16;
++                            const last_y: usize = 32;
++                            const last_rows: usize = last_y * 16;
++                            const sk_pout = m.b.w_deq + 128 * 1024 * 1024;
++                            const sk_pml = sk_pout + 3 * last_rows * v.n_heads * 128 * 4;
++                            var a: Args = .{};
++                            a.add(q_b);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(ao_b);
++                            a.add(sk_pout);
++                            a.add(sk_pml);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0 + m1a));
++                            a.add(ci(m1b));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(local_scale);
++                            a.add(ci(ny));
++                            a.add(ci(last_y));
++                            try cuda.launch.launch(m.f_attn_prefill_fp8_qk_splitk3, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(ny + 2 * last_y), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            var ma: Args = .{};
++                            ma.add(sk_pout);
++                            ma.add(sk_pml);
++                            ma.add(ao_b);
++                            ma.add(ci(last_rows));
++                            ma.add(ci(v.n_heads));
++                            try cuda.launch.launch(m.f_attn_prefill_splitk3_merge, .{ .grid = .{ .x = u(last_rows), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                        } else {
++                            var a: Args = .{};
++                            a.add(q_b);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(ao_b);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0 + m1a));
++                            a.add(ci(m1b));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(ci(kv.ring));
++                            a.add(ci(win));
++                            a.add(local_scale);
++                            try cuda.launch.launch(f_prefill_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u((m1b + 15) / 16), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                        }
++                    }
++                    try m.runW8A8Fused(s, m.b.attn_out + m1a * local_q * 2, L.wo, partial_mb1_ptr + m1a * H * 2, m1b, H, local_q, false, w_deq_slot1);
++                    try m.ev_mb1a_ar_start.record(s);
++                    if (do_prof) try pev[6].record(s);
++
++                    try m.s_aux.wait(m.ev_mb1a_ar_start);
++                    try m.comm.?.allReduce(partial_mb1_ptr + m1a * H * 2, recv_mb1_ptr + m1a * H * 2, m1b * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_mb1a_ar_done.record(m.s_aux);
++                    try m.runTp4NcclRsNormInPlace(m.s_aux, m.b.ey, L.expert_output_norm, m.b.pick, m.b.wts, m.b.partial, m0);
++                    try m.comm.?.allReduce(m.b.partial, m.b.recv, m0 * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_ar_done.record(m.s_aux);
++
++                    // res_norm_a + Sh + Rtr for MB1a (overlaps AR(wo MB1b)!)
++                    try s.wait(m.ev_fc1_ag_done);
++                    {
++                        const sh_xq_ba = (m1a_pad * H + 255) & ~@as(usize, 255);
++                        const sh_sc_ba = (m1a_pad * 4 + 255) & ~@as(usize, 255);
++                        var a: Args = .{};
++                        a.add(recv_mb1_ptr);
++                        a.add(L.post_attention_norm);
++                        a.add(L.post_attention_res_scale);
++                        a.add(L.ffn_norm);
++                        a.add(L.experts.suh_up);
++                        a.add(m.b.res + m0 * H * 4);
++                        a.add(m.b.normed + m0 * H * 2);
++                        a.add(m.b.xu);
++                        a.add(xu_sc_ptr);
++                        a.add(w_deq_slot0);
++                        a.add(w_deq_slot0 + sh_xq_ba);
++                        a.add(ci(m1a));
++                        a.add(ci(H));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_rot_fp8_s8_bf16, .{ .grid = .{ .x = u(m1a), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        try m.runPrefillW8A8PreQuantS8(s, w_deq_slot0, w_deq_slot0 + sh_xq_ba, w_deq_slot0 + sh_xq_ba + sh_sc_ba, L.shared_up_t, m.b.ffn_act, w_deq_slot1, m1a, v.shared_inter, H);
++                        try m.runW8A8FusedPreQuant(s, m.b.ffn_act, w_deq_slot1, L.shared_down_t, partial_sh1_ptr, m1a, H, v.shared_inter, false);
++                    }
++                    {
++                        try m.gemms.run(s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits, m1a, cfg.num_experts, H, .f32);
++                        var a: Args = .{};
++                        a.add(m.b.router_logits);
++                        a.add(L.router_bias);
++                        a.add(pick_mb1_ptr);
++                        a.add(wts_mb1_ptr);
++                        a.add(ci(m1a));
++                        a.add(ci(cfg.num_experts));
++                        a.add(ci(top_k));
++                        a.add(ci(exp_base));
++                        a.add(ci(v.local_experts));
++                        a.add(cfg.routed_scaling_factor);
++                        try cuda.launch.launch(m.f_router, .{ .grid = .{ .x = u((m1a + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++
++                    // res_norm_a + Sh + Rtr for MB1b (overlaps head of RS+norm+AR(cur MB0)!)
++                    try s.wait(m.ev_mb1a_ar_done);
++                    {
++                        const sh_xq_bb = (m1b_pad * H + 255) & ~@as(usize, 255);
++                        const sh_sc_bb = (m1b_pad * 4 + 255) & ~@as(usize, 255);
++                        var a: Args = .{};
++                        a.add(recv_mb1_ptr + m1a * H * 2);
++                        a.add(L.post_attention_norm);
++                        a.add(L.post_attention_res_scale);
++                        a.add(L.ffn_norm);
++                        a.add(L.experts.suh_up);
++                        a.add(m.b.res + (m0 + m1a) * H * 4);
++                        a.add(m.b.normed + (m0 + m1a) * H * 2);
++                        a.add(m.b.xu + m1a * H);
++                        a.add(xu_sc_ptr + m1a * 4);
++                        a.add(w_deq_slot0);
++                        a.add(w_deq_slot0 + sh_xq_bb);
++                        a.add(ci(m1b));
++                        a.add(ci(H));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_rot_fp8_s8_bf16, .{ .grid = .{ .x = u(m1b), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        try m.runPrefillW8A8PreQuantS8(s, w_deq_slot0, w_deq_slot0 + sh_xq_bb, w_deq_slot0 + sh_xq_bb + sh_sc_bb, L.shared_up_t, m.b.ffn_act, w_deq_slot1, m1b, v.shared_inter, H);
++                        try m.runW8A8FusedPreQuant(s, m.b.ffn_act, w_deq_slot1, L.shared_down_t, partial_sh1_ptr + m1a * H * 2, m1b, H, v.shared_inter, false);
++                    }
++                    // Queue AR(sh li, MB1) IMMEDIATELY after Sh(MB1b) so s_aux never waits on MoE(MB1)!
++                    try m.ev_join.record(s);
++                    try m.s_aux.wait(m.ev_join);
++                    try m.comm.?.allReduce(partial_sh1_ptr, recv_sh1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
++                    {
++                        try m.gemms.run(s, m.b.normed + (m0 + m1a) * H * 2, L.gate_kernel_t, m.b.router_logits, m1b, cfg.num_experts, H, .f32);
++                        var a: Args = .{};
++                        a.add(m.b.router_logits);
++                        a.add(L.router_bias);
++                        a.add(pick_mb1_ptr + m1a * top_k * 4);
++                        a.add(wts_mb1_ptr + m1a * top_k * 4);
++                        a.add(ci(m1b));
++                        a.add(ci(cfg.num_experts));
++                        a.add(ci(top_k));
++                        a.add(ci(exp_base));
++                        a.add(ci(v.local_experts));
++                        a.add(cfg.routed_scaling_factor);
++                        try cuda.launch.launch(m.f_router, .{ .grid = .{ .x = u((m1b + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++                } else {
++                    {
++                        const use_sk3 = !L.is_local and m.prefill_fp8_qk and !m.prefill_fp8_pv and m.prefill_attn_splitk and m.w.dense_q8 and m1 == 2048 and (p0 + m0) >= 8192 and v.n_kv_heads == 2;
++                        if (use_sk3) {
++                            const ny: usize = m1 / 16;
++                            const last_y: usize = 32;
++                            const last_rows: usize = last_y * 16;
++                            const sk_pout = m.b.w_deq + 128 * 1024 * 1024;
++                            const sk_pml = sk_pout + 3 * last_rows * v.n_heads * 128 * 4;
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(sk_pout);
++                            a.add(sk_pml);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0));
++                            a.add(ci(m1));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(local_scale);
++                            a.add(ci(ny));
++                            a.add(ci(last_y));
++                            try cuda.launch.launch(m.f_attn_prefill_fp8_qk_splitk3, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(ny + 2 * last_y), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            var ma: Args = .{};
++                            ma.add(sk_pout);
++                            ma.add(sk_pml);
++                            ma.add(m.b.attn_out);
++                            ma.add(ci(last_rows));
++                            ma.add(ci(v.n_heads));
++                            try cuda.launch.launch(m.f_attn_prefill_splitk3_merge, .{ .grid = .{ .x = u(last_rows), .y = u(v.n_heads), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                        } else {
++                            var a: Args = .{};
++                            a.add(m.b.q);
++                            a.add(kv.kc);
++                            a.add(kv.ks);
++                            a.add(kv.vc);
++                            a.add(kv.vs);
++                            a.add(m.b.attn_out);
++                            a.add(ci(pslot));
++                            a.add(ci(p0 + m0));
++                            a.add(ci(m1));
++                            a.add(ci(v.n_heads));
++                            a.add(ci(v.n_kv_heads));
++                            a.add(ci(kv.cap));
++                            a.add(ci(kv.ring));
++                            a.add(ci(win));
++                            a.add(local_scale);
++                            try cuda.launch.launch(f_prefill_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u((m1 + 15) / 16), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                        }
++                    }
++                    try m.runW8A8Fused(s, m.b.attn_out, L.wo, partial_mb1_ptr, m1, H, local_q, false, w_deq_slot1);
++                    try m.ev_mb1a_ar_start.record(s);
++                    if (do_prof) try pev[6].record(s);
++
++                    // Priority on s_aux: AR(wo li, MB1) FIRST -> ev_mb1a_ar_done, THEN RS+norm+AR(li, MB0) -> ev_ar_done!
++                    try m.s_aux.wait(m.ev_mb1a_ar_start);
++                    try m.comm.?.allReduce(partial_mb1_ptr, recv_mb1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_mb1a_ar_done.record(m.s_aux);
++                    try m.runTp4NcclRsNormInPlace(m.s_aux, m.b.ey, L.expert_output_norm, m.b.pick, m.b.wts, m.b.partial, m0);
++                    try m.comm.?.allReduce(m.b.partial, m.b.recv, m0 * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_ar_done.record(m.s_aux);
++
++                    // --- MB1 FFN (res_norm_a + Shared + Router + MoE) on s: 100% overlapped behind RS+AR(li, MB0) on s_aux! ---
++                    try s.wait(m.ev_mb1a_ar_done);
++                    {
++                        const sh_xq_b1 = (m1_pad * H + 255) & ~@as(usize, 255);
++                        const sh_sc_b1 = (m1_pad * 4 + 255) & ~@as(usize, 255);
++                        var a: Args = .{};
++                        a.add(recv_mb1_ptr);
++                        a.add(L.post_attention_norm);
++                        a.add(L.post_attention_res_scale);
++                        a.add(L.ffn_norm);
++                        a.add(L.experts.suh_up);
++                        a.add(m.b.res + m0 * H * 4);
++                        a.add(m.b.normed + m0 * H * 2);
++                        a.add(m.b.xu);
++                        a.add(xu_sc_ptr);
++                        a.add(w_deq_slot0);
++                        a.add(w_deq_slot0 + sh_xq_b1);
++                        a.add(ci(m1));
++                        a.add(ci(H));
++                        a.add(cfg.rms_eps);
++                        try cuda.launch.launch(m.f_residual_norm_rot_fp8_s8_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++
++                        try m.runPrefillW8A8PreQuantS8(s, w_deq_slot0, w_deq_slot0 + sh_xq_b1, w_deq_slot0 + sh_xq_b1 + sh_sc_b1, L.shared_up_t, m.b.ffn_act, w_deq_slot1, m1, v.shared_inter, H);
++                        try m.runW8A8FusedPreQuant(s, m.b.ffn_act, w_deq_slot1, L.shared_down_t, partial_sh1_ptr, m1, H, v.shared_inter, false);
++                    }
++                    try m.ev_join.record(s);
++                    try m.s_aux.wait(m.ev_join);
++                    try m.comm.?.allReduce(partial_sh1_ptr, recv_sh1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
++                    {
++                        try m.gemms.run(s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits, m1, cfg.num_experts, H, .f32);
++                        var a: Args = .{};
++                        a.add(m.b.router_logits);
++                        a.add(L.router_bias);
++                        a.add(pick_mb1_ptr);
++                        a.add(wts_mb1_ptr);
++                        a.add(ci(m1));
++                        a.add(ci(cfg.num_experts));
++                        a.add(ci(top_k));
++                        a.add(ci(exp_base));
++                        a.add(ci(v.local_experts));
++                        a.add(cfg.routed_scaling_factor);
++                        try cuda.launch.launch(m.f_router, .{ .grid = .{ .x = u((m1 + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
++                    }
++                }
++                {
++                    const P1 = m1 * top_k;
++                    try m.g_router.route(s, pick_mb1_ptr, P1, v.local_experts, 64, m.p_plan);
++                    const items1_64 = cuda.grouped.maxItems(P1, v.local_experts, 64);
++                    const items1_128 = cuda.grouped.maxItems(P1, v.local_experts, 128);
++                    const it128_stride = (items1_64 * 3 * 4 + 255) & ~@as(usize, 255);
++                    const items128_ptr = m.p_plan.rank;
++                    const cnt128_ptr = items128_ptr + it128_stride;
++                    {
++                        var ma: Args = .{};
++                        ma.add(m.p_plan.items);
++                        ma.add(m.p_plan.counts);
++                        ma.add(items128_ptr);
++                        ma.add(cnt128_ptr);
++                        try cuda.launch.launch(m.f_merge_items_128, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ma);
++                    }
++                    {
++                        var a: Args = .{};
++                        a.add(m.b.xu);
++                        a.add(xu_sc_ptr);
++                        a.add(L.experts.up_ptrs);
++                        a.add(items128_ptr);
++                        a.add(cnt128_ptr);
++                        a.add(m.p_plan.members);
++                        a.add(L.experts.svh_up);
++                        a.add(L.experts.suh_dn);
++                        a.add(m.b.xd);
++                        a.add(ci(H));
++                        a.add(ci(I));
++                        a.add(ci(top_k));
++                        try cuda.launch.launch(m.f_prompt_up_k4_fp8, .{ .grid = .{ .x = u(I / 128), .y = u(items1_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    }
++                    if (do_prof) try pev[7].record(s);
++                    if (m1 < 1536) {
++                        var a: Args = .{};
++                        a.add(m.b.xd);
++                        a.add(L.experts.dn_ptrs);
++                        a.add(m.p_plan.items);
++                        a.add(m.p_plan.counts);
++                        a.add(m.p_plan.members);
++                        a.add(L.experts.svh_dn);
++                        a.add(ey_mb1_ptr);
++                        a.add(ci(I));
++                        a.add(ci(H));
++                        a.add(ci(m1));
++                        try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm64_tp4q, .{ .grid = .{ .x = u(H / 256), .y = u(items1_64), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    } else {
++                        var a: Args = .{};
++                        a.add(m.b.xd);
++                        a.add(L.experts.dn_ptrs);
++                        a.add(items128_ptr);
++                        a.add(cnt128_ptr);
++                        a.add(m.p_plan.members);
++                        a.add(L.experts.svh_dn);
++                        a.add(ey_mb1_ptr);
++                        a.add(ci(I));
++                        a.add(ci(H));
++                        a.add(ci(m1));
++                        try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm128_tp4q, .{ .grid = .{ .x = u(H / 128), .y = u(items1_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                    }
+                 }
+-                try m.runW8A8Fused(s, m.b.normed + m0 * H * 2, L.dense_up, m.b.ffn_act, m1, v.dense_inter, H, true, w_deq_slot0);
+-                if (do_prof) try pev[7].record(s);
+-                try m.runW8A8Fused(s, m.b.ffn_act, L.dense_down, m.b.partial + m0 * H * 2, m1, H, v.dense_inter, false, w_deq_slot0);
+                 if (do_prof) try pev[8].record(s);
+-                try m.ev_fork.record(s);
+-                try m.s_aux.wait(m.ev_fork);
+-                try m.comm.?.allReduce(m.b.partial + m0 * H * 2, m.b.recv + m0 * H * 2, m1 * H, .bf16, .sum, m.s_aux.handle);
+-                try m.ev_mb1_ar_done.record(m.s_aux);
+                 if (do_prof) try pev[9].record(s);
+ 
+-                // 5. ResNorm_F(MB0) + L0->L1 handoff (hides AR(dense_down MB1) behind L1 Attn(MB0)!)
+                 const next_w8a8_qkv = blk: {
+                     if (!m.prefill_fused_s8 or li + 1 >= cfg.num_layers) break :blk false;
+                     const nL = m.w.layers[li + 1];
+@@ -2027,46 +3248,133 @@ pub const Model = struct {
+                     break :blk m.canPrefillW8A8(nL.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
+                         m.canPrefillW8A8(nL.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024);
+                 };
+-                try s.wait(m.ev_ar_done);
+-                if (next_w8a8_qkv) {
+-                    var a: Args = .{};
+-                    a.add(m.b.recv);
+-                    a.add(@as(u64, 0));
+-                    a.add(L.post_ffn_norm);
+-                    a.add(L.post_ffn_res_scale);
+-                    a.add(next_norm);
+-                    a.add(m.b.res);
+-                    a.add(qkv_xq0_ptr);
+-                    a.add(qkv_sc0_ptr);
+-                    a.add(ci(m0));
+-                    a.add(ci(H));
+-                    a.add(ci(0));
+-                    a.add(ci(rows));
+-                    a.add(cfg.rms_eps);
+-                    try cuda.launch.launch(m.f_residual_norm_strided_s8_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+-                    mb0_is_s8 = true;
++
++                if (li + 1 == cfg.num_layers) {
++                    // Final layer flush: sync ey_mb1_ptr from MoE(L63, MB1) before enqueueing RS+AR(L63, MB1) on s_aux!
++                    try m.ev_mb1a_ar_start.record(s);
++                    try m.s_aux.wait(m.ev_mb1a_ar_start);
++                    try m.runTp4NcclRsNormInPlace(m.s_aux, ey_mb1_ptr, L.expert_output_norm, pick_mb1_ptr, wts_mb1_ptr, partial_mb1_ptr, m1);
++                    try m.comm.?.allReduce(partial_mb1_ptr, recv_mb1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
++                    try m.ev_mb1_ar_done.record(m.s_aux);
++
++                    const cur_tap: ?usize = if (m.dr) |dr| dr.tapIndex(li) else null;
++                    try s.wait(m.ev_ar_done);
++                    {
++                        var a: Args = .{};
++                        a.add(m.b.recv);
++                        a.add(L.shared_output_norm);
++                        a.add(L.post_ffn_norm);
++                        a.add(L.post_ffn_res_scale);
++                        a.add(next_norm);
++                        a.add(m.b.res);
++                        a.add(m.b.normed);
++                        if (cur_tap) |ti| {
++                            a.add(m.dr.?.tapbuf);
++                            a.add(ci(m0));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_tap_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m0));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
++                        mb0_is_s8 = false;
++                    }
++                    var fc_hoisted = false;
++                    var fc_split = false;
++                    const local_H = H / m.w.world;
++                    const fc_recv_mb1_off = m.w.world * m0 * local_H * 2;
++                    if (m.dr) |dr| {
++                        if (pending_dr_record) {
++                            if (m.prefill_l63_pipe and m1 > 0 and dr.canSplitRecord(rows)) {
++                                const w_fc = try dr.prepareFc(s);
++                                try dr.runFcRange(s, w_fc, 0, m0);
++                                try m.ev_fc0_done.record(s);
++                                try m.s_aux.wait(m.ev_fc0_done);
++                                try dr.recordFcGatherRange(m.s_aux, 0, m0, 0);
++                                try m.ev_fc0_ag_done.record(m.s_aux);
++                                try dr.runFcRange(s, w_fc, m0, m1);
++                                try m.ev_fc1_done.record(s);
++                                try m.s_aux.wait(m.ev_fc1_done);
++                                try dr.recordFcGatherRange(m.s_aux, m0, m1, fc_recv_mb1_off);
++                                try m.ev_fc1_ag_done.record(m.s_aux);
++                                fc_split = true;
++                            } else {
++                                try dr.recordFcOnly(s, rows);
++                                fc_hoisted = true;
++                            }
++                        }
++                    }
++                    try s.wait(m.ev_mb1_ar_done);
++                    {
++                        var a: Args = .{};
++                        a.add(recv_mb1_ptr);
++                        a.add(L.shared_output_norm);
++                        a.add(L.post_ffn_norm);
++                        a.add(L.post_ffn_res_scale);
++                        a.add(next_norm);
++                        a.add(m.b.res + m0 * H * 4);
++                        a.add(m.b.normed + m0 * H * 2);
++                        if (cur_tap) |ti| {
++                            a.add(m.dr.?.tapbuf + m0 * dspark.NUM_TAPS * H * 2);
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(ci(dspark.NUM_TAPS));
++                            a.add(ci(ti));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_tap_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        } else {
++                            a.add(ci(m1));
++                            a.add(ci(H));
++                            a.add(ci(1));
++                            a.add(ci(rows));
++                            a.add(cfg.rms_eps);
++                            try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        }
++                        mb1_is_s8 = false;
++                    }
++                    if (m.dr) |dr| {
++                        if (cur_tap) |ti| {
++                            if (ti + 1 == dspark.NUM_TAPS) pending_dr_record = true;
++                        }
++                        if (pending_dr_record) {
++                            if (fc_split) {
++                                try s.wait(m.ev_fc0_ag_done);
++                                try dr.unpackNormRange(s, 0, m0, 0);
++                                const w_wkv = try dr.prepareWkvAll(s);
++                                try dr.runWkvRange(s, w_wkv, 0, m0, m.b.pos, m.b.slot);
++                                try s.wait(m.ev_fc1_ag_done);
++                                try dr.unpackNormRange(s, m0, m1, fc_recv_mb1_off);
++                                try dr.runWkvRange(s, w_wkv, m0, m1, m.b.pos, m.b.slot);
++                            } else if (fc_hoisted) {
++                                try dr.recordFcGather(s, rows);
++                                try dr.recordAfterGather(s, rows, m.b.pos, m.b.slot, false);
++                            } else {
++                                try dr.record(s, rows, m.b.pos, m.b.slot, false);
++                            }
++                            pending_dr_record = false;
++                        }
++                    }
++                    prev_mb1_pending = false;
++                    prev_tp4_mb1_pending = false;
+                 } else {
+-                    var a: Args = .{};
+-                    a.add(m.b.recv);
+-                    a.add(@as(u64, 0));
+-                    a.add(L.post_ffn_norm);
+-                    a.add(L.post_ffn_res_scale);
+-                    a.add(next_norm);
+-                    a.add(m.b.res);
+-                    a.add(m.b.normed);
+-                    a.add(ci(m0));
+-                    a.add(ci(H));
+-                    a.add(ci(0));
+-                    a.add(ci(rows));
+-                    a.add(cfg.rms_eps);
+-                    try cuda.launch.launch(m.f_residual_norm_strided_bf16, .{ .grid = .{ .x = u(m0), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
+-                    mb0_is_s8 = false;
++                    prev_mb1_pending = true;
++                    prev_tp4_mb1_pending = true;
++                    prev_li = li;
++                    prev_mb1_want_s8 = next_w8a8_qkv;
+                 }
+-                if (do_prof) try pev[10].record(s);
+-                prev_mb1_pending = true;
+-                prev_li = li;
+-                prev_mb1_want_s8 = next_w8a8_qkv;
+                 if (do_prof) {
++                    try pev[10].record(s);
+                     try pev[11].record(s);
+                     try pev[11].synchronize();
+                     for (0..11) |pi| pms[pi] += try pev[pi].elapsedMs(pev[pi + 1]);
+@@ -2978,13 +4286,15 @@ pub const Model = struct {
+                 const f_part_use = if (use_fp8_exl3) m.f_partition_2phase_128 else m.f_partition_2phase;
+                 const dn_gx: usize = if (use_fp8_exl3) (H / 128) else (H / 256);
+                 if (do_prof) try pev[7].record(s);
+-                const use_dyn_exdn = !v.moe_tp4 and m.prefill_2phase and m.prefill_dyn_exdn and use_fp8_exl3 and rows >= 480;
++                const use_tp4_dyn_exdn = v.moe_tp4 and !m.tp4_prefill_roce_rs and m.prefill_2phase and m.prefill_dyn_exdn and use_fp8_exl3 and rows >= 240;
++                const use_dyn_exdn = (!v.moe_tp4 and m.prefill_2phase and m.prefill_dyn_exdn and use_fp8_exl3 and rows >= 480) or use_tp4_dyn_exdn;
+                 const use_2ph_exdn = !v.moe_tp4 and m.prefill_2phase and !use_dyn_exdn and rows >= 1536;
+                 if (use_dyn_exdn) {
+                     // Single-launch dynamic-flag ex_dn (0 extra VRAM, uses dead p_plan.rank):
+-                    // Use BM=64 BN=256 for rows<=1024 (-13 to -33 ms vs BM=128 on 512t..783t!) and BM=128 BN=128 for >1024 (2K..4K)!
+-                    const use_bm64_dn = (rows <= 1024);
+-                    const dn_items_max = if (use_bm64_dn) items_64 else items_128;
++                    // EP4: BM=64 for rows<=1024, BM=128 for >1024.
++                    // TP4 (I=1024): BM=64 TP4Q for rows<=2048 (-37ms on 2K, -32ms on 512t!), BM=128 TP4Q + boundary-split partitioner for >2048 (-63ms/4K)!
++                    const use_bm64_dn = if (v.moe_tp4) (rows <= 2048) else (rows <= 1024);
++                    const dn_items_max = if (use_bm64_dn or v.moe_tp4) items_64 else items_128;
+                     const it_stride = (dn_items_max * 3 * 4 + 255) & ~@as(usize, 255);
+                     const items_dyn_ptr = m.p_plan.rank;
+                     const defer_tmp_ptr = items_dyn_ptr + it_stride;
+@@ -3007,19 +4317,21 @@ pub const Model = struct {
+                         a.add(ready_flag_ptr);
+                         try cuda.launch.launch(m.f_partition_dyn_64, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                     } else {
++                        const k_def: usize = if (v.moe_tp4) @max(m.prefill_dyn_kdefer, @as(usize, 512)) else m.prefill_dyn_kdefer;
+                         var a: Args = .{};
+                         a.add(m.p_plan.items);
+                         a.add(m.p_plan.counts);
+                         a.add(m.p_plan.members);
+                         a.add(ci(p_split));
+-                        a.add(ci(m.prefill_dyn_kdefer));
++                        a.add(ci(k_def));
+                         a.add(items_dyn_ptr);
+                         a.add(defer_tmp_ptr);
+                         a.add(cnt_dyn_ptr);
+                         a.add(c_mb0_ptr);
+                         a.add(done_cnt_ptr);
+                         a.add(ready_flag_ptr);
+-                        try cuda.launch.launch(m.f_partition_dyn_128, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
++                        const f_p128 = if (v.moe_tp4) m.f_partition_dyn_128_split else m.f_partition_dyn_128;
++                        try cuda.launch.launch(f_p128, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                     }
+                     try m.ev_ar_start.record(s);
+                     {
+@@ -3036,7 +4348,15 @@ pub const Model = struct {
+                         a.add(c_mb0_ptr);
+                         a.add(done_cnt_ptr);
+                         a.add(ready_flag_ptr);
+-                        if (use_bm64_dn) {
++                        if (v.moe_tp4) {
++                            a.add(ci(m0));
++                            a.add(ci(m1));
++                            if (use_bm64_dn) {
++                                try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm64_tp4q_dyn, .{ .grid = .{ .x = u(H / 256), .y = u(items_64), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            } else {
++                                try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm128_tp4q_dyn, .{ .grid = .{ .x = u(H / 128), .y = u(items_64), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            }
++                        } else if (use_bm64_dn) {
+                             try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm64_dyn, .{ .grid = .{ .x = u(H / 256), .y = u(items_64), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                         } else {
+                             try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm128_dyn, .{ .grid = .{ .x = u(H / 128), .y = u(items_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+@@ -3048,7 +4368,9 @@ pub const Model = struct {
+                         wa.add(ready_flag_ptr);
+                         try cuda.launch.launch(m.f_wait_flag_u32, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, m.s_aux, &wa);
+                     }
+-                    {
++                    if (v.moe_tp4) {
++                        try m.runTp4NcclRsNormInPlace(m.s_aux, m.b.ey, L.expert_output_norm, m.b.pick, m.b.wts, m.b.partial, m0);
++                    } else {
+                         var a: Args = .{};
+                         a.add(m.b.ey);
+                         a.add(L.expert_output_norm);
+@@ -3065,7 +4387,11 @@ pub const Model = struct {
+                     try m.ev_ar_done.record(m.s_aux);
+ 
+                     if (do_prof) try pev[8].record(s);
+-                    {
++                    if (v.moe_tp4) {
++                        try m.ev_fork.record(s);
++                        try m.s_aux.wait(m.ev_fork);
++                        try m.runTp4NcclRsNormInPlace(m.s_aux, m.b.ey + m0 * top_k * H * 2, L.expert_output_norm, m.b.pick + m0 * top_k * 4, m.b.wts + m0 * top_k * 4, m.b.partial + m0 * H * 2, m1);
++                    } else {
+                         var a: Args = .{};
+                         a.add(m.b.ey + m0 * top_k * H * 2);
+                         a.add(L.expert_output_norm);
+@@ -3077,9 +4403,9 @@ pub const Model = struct {
+                         a.add(ci(top_k));
+                         a.add(cfg.rms_eps);
+                         try cuda.launch.launch(m.f_exp_norm_sum_bf16, .{ .grid = .{ .x = u(m1), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &a);
++                        try m.ev_fork.record(s);
++                        try m.s_aux.wait(m.ev_fork);
+                     }
+-                    try m.ev_fork.record(s);
+-                    try m.s_aux.wait(m.ev_fork);
+                     try m.comm.?.allReduce(m.b.partial + m0 * H * 2, m.b.recv + m0 * H * 2, m1 * H, .bf16, .sum, m.s_aux.handle);
+                     try m.ev_mb1_ar_done.record(m.s_aux);
+                     if (do_prof) try pev[9].record(s);
+@@ -3968,7 +5294,38 @@ pub const Model = struct {
+                             try cuda.launch.launch(m.f_prompt_up_k4_fp8, .{ .grid = .{ .x = u(I / 128), .y = u(items_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                         }
+                         if (do_prof) try pev[7].record(s);
+-                        if (rows <= 1024) {
++                        const nonpipe_tp4_roce_rs = v.moe_tp4 and (!fast_prompt or m.tp4_prefill_roce_rs) and m.roce_fuse and m.w.world == 4 and
++                            (m.roce_multi != null) and m.roce_multi.?.canFuseErgoTp4Rs(@min(rows, m.roce_multi.?.maxTp4RsRows(H)), H);
++                        const nonpipe_tp4q_inplace = v.moe_tp4 and !nonpipe_tp4_roce_rs;
++                        if (nonpipe_tp4q_inplace) {
++                            if (rows <= 2048) {
++                                var a: Args = .{};
++                                a.add(m.b.xd);
++                                a.add(L.experts.dn_ptrs);
++                                a.add(m.p_plan.items);
++                                a.add(m.p_plan.counts);
++                                a.add(m.p_plan.members);
++                                a.add(L.experts.svh_dn);
++                                a.add(m.b.ey);
++                                a.add(ci(I));
++                                a.add(ci(H));
++                                a.add(ci(rows));
++                                try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm64_tp4q, .{ .grid = .{ .x = u(H / 256), .y = u(items_64), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            } else {
++                                var a: Args = .{};
++                                a.add(m.b.xd);
++                                a.add(L.experts.dn_ptrs);
++                                a.add(items128_ptr);
++                                a.add(cnt128_ptr);
++                                a.add(m.p_plan.members);
++                                a.add(L.experts.svh_dn);
++                                a.add(m.b.ey);
++                                a.add(ci(I));
++                                a.add(ci(H));
++                                a.add(ci(rows));
++                                try cuda.launch.launch(m.f_prompt_dn_k6_fp8_bm128_tp4q, .{ .grid = .{ .x = u(H / 128), .y = u(items_128), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++                            }
++                        } else if (rows <= 1024) {
+                             var a: Args = .{};
+                             a.add(m.b.xd);
+                             a.add(L.experts.dn_ptrs);
+@@ -4378,7 +5735,11 @@ pub const Model = struct {
+                             if (do_overlap) {
+                                 try s.wait(m.ev_join);
+                             }
+-                            try m.runTp4NcclRsNorm(s, m.b.ey, L.expert_output_norm, m.b.pick, m.b.wts, m.b.partial, rows);
++                            if (fast_prompt and use_fp8_exl3_nonpipe) {
++                                try m.runTp4NcclRsNormInPlace(s, m.b.ey, L.expert_output_norm, m.b.pick, m.b.wts, m.b.partial, rows);
++                            } else {
++                                try m.runTp4NcclRsNorm(s, m.b.ey, L.expert_output_norm, m.b.pick, m.b.wts, m.b.partial, rows);
++                            }
+                         }
+                         if (do_prof) try pev[9].record(s);
+                     } else {

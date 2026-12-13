@@ -1,0 +1,151 @@
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -180,6 +180,8 @@
+     dspark_rej_conf: f32 = 1.0,
+     // R24/R25: Fixed-width dynamic tree verification (3-level branches + calibrated online softmax-share pricing + C=1/C=2/C>=3 + long-ctx)
+     tree_enable: bool = true,
++    c1_reach: bool = true,
++    c1_ab: bool = false,
+     tree_alpha: f32 = 0.58,
+     tree_beta: f32 = 0.85,
+     tree_beta2: f32 = 0.50,
+@@ -1541,6 +1543,52 @@
+ 
+     /// R24/R25: Lazy best-first fixed-width dynamic tree builder (called in windows.plan(), preserving 100% async_draft overlap!).
+     /// Builds optimal probability-ordered subtree over trunk U {X1->X1B->X1BC, AX->AXB, ABX, X2} with 0 B extra VRAM.
++    // The verifier uses the same seed, logical depth and token id. This is a
++    // predictor feature only. No draw is consumed and the target still picks
++    // every emitted token, including corrections and the bonus token.
++    fn raceFeature(seed: u64, pos: u32, token: u32) f64 {
++        const u = @min(lanes.gpu_rule.uniform24(seed, pos, token), 0x1.fffffep-1);
++        return -@log(-@log(@as(f64, u))) - 0.577;
++    }
++
++    // Conditional logistic fits on 16 separate 512-token essay traces.
++    // Rows: first three trunk edges, deeper trunk, first alternative,
++    // continuation of an alternative. Fit only where the parent was hit.
++    fn priceC1(s: *lanes.Stream, lane: *const Lane, seed: u64, cands: anytype) void {
++        const weights = [4][10]f64{
++            .{ -1.42632, 0.70212, 0.34127, -0.14811, 0.44219, 0.88402, 0.16030, -0.18746, 0.00317, -0.00837 },
++            .{ 0.25221, 1.09171, 0.23862, -0.00485, 0, 0, 0.06315, -0.03268, -0.30098, 0 },
++            .{ -0.78404, 0.63631, 0.33732, -0.17161, -0.34687, 0.35309, 0.00440, 0.89684, 0.16037, 0.03699 },
++            .{ -0.03001, 0.83757, 0.23858, 0.09255, 0.03902, -0.16759, 0.05881, -0.19458, 0.26038, 0 },
++        };
++        var depth: [dspark.DRAFTS + 8]usize = undefined;
++        var prior: [dspark.DRAFTS + 8]f64 = undefined;
++        for (cands, 0..) |*c, i| {
++            const parent = c.orig_parent;
++            const k = if (parent < 0) 0 else depth[@intCast(parent)] + 1;
++            depth[i] = k;
++            prior[i] = c.reach;
++            const edge = std.math.clamp(c.reach / (if (parent < 0) 1.0 else prior[@intCast(parent)]), 0.001, 0.999);
++            const group: usize = if (c.is_trunk) (if (k < 3) 0 else 1) else if (parent < 0 or cands[@intCast(parent)].is_trunk) 2 else 3;
++            const pos: u32 = @intCast(s.cache_len + 1 + k);
++            const alt = lane.held_alts[@min(k, 2)];
++            const paired = k < 3 and alt.id1 != 0xffffffff;
++            const other = if (c.is_trunk) alt.id1 else lane.held[k];
++            const features = [10]f64{
++                1, @log(edge / (1 - edge)), raceFeature(seed, pos, c.tok),
++                if (paired) raceFeature(seed, pos, other) else -0.577,
++                if (paired) std.math.clamp(alt.d1, 0, 10) else 0,
++                if (paired) alt.q_share1 else 0, @floatFromInt(k),
++                clampedConf(lane.held_conf[k]),
++                if (k + 1 < lane.nheld) clampedConf(lane.held_conf[k + 1]) else 0.5,
++                @floatFromInt(@intFromBool(k == 0)),
++            };
++            var logit: f64 = 0;
++            for (features, weights[group]) |v, w| logit += v * w;
++            c.reach = (if (parent < 0) 1.0 else cands[@intCast(parent)].reach) / (1 + @exp(-logit));
++        }
++    }
++
+     fn treeFn(p: *anyopaque, s: *lanes.Stream, a: std.mem.Allocator) anyerror!?be.Held {
+         const l = of(p);
+         if (!l.tree_enable or s.sampling == null or s.sampling.?.temperature <= 0.0) return null;
+@@ -1713,6 +1761,16 @@
+             }
+         }
+ 
++        // Offline crossover: ~6 ms per extra row at ~32 tokens/s.
++        // Price against the stream's overall rate, not the current prefix's
++        // local rate, which over-buys rows at the least predictable prefixes.
++        const rule = cuda.sample.ruleFor(s.sampling) orelse return null;
++        const priced = l.c1_reach and n_lanes == 1 and stream_temp == 1.0 and
++            s.cache_len <= 4096 and rule.top_k == 0 and rule.top_p == 0.99 and
++            rule.min_log == -std.math.inf(f32) and !l.tree_x2 and !l.dspark_rej and
++            !l.dspark_coupled and (!l.c1_ab or std.c.access("/tmp/ergo-c1-control", 0) != 0);
++        if (priced) priceC1(s, lane, rule.seed, cands[0..nc]);
++
+         // Greedy best-first topological selection (parent always precedes child; descending reach order!)
+         const take_n = @min(nc, max_nodes);
+         var picked: [dspark.DRAFTS + 8]bool = @splat(false);
+@@ -1740,12 +1798,15 @@
+             lane.tree_reach[out_n] = cands[bi].reach;
+             if (!cands[bi].is_trunk) any_sib = true;
+         }
+-        if (!any_sib or out_n == 0) return null;
++        if ((!any_sib and !priced) or out_n == 0) return null;
++        if (priced) {
++            while (out_n > 1 and lane.tree_reach[out_n - 1] < 0.19) out_n -= 1;
++        }
+ 
+         lane.ntree = @intCast(out_n);
+         const toks = try a.dupe(u32, lane.tree_toks[0..out_n]);
+         const parents = try a.dupe(i32, lane.tree_parents[0..out_n]);
+-        return .{ .count = @intCast(out_n), .tokens = toks, .parents = parents };
++        return .{ .count = @intCast(out_n), .tokens = toks, .parents = parents, .prepriced = priced };
+     }
+ 
+     fn probabilitiesFn(p: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
+@@ -2056,6 +2117,8 @@
+             .dspark_rej_beta = envFloatDefault("TF_ERGO_DSPARK_REJ_BETA", 1.0),
+             .dspark_rej_cut = envFloatDefault("TF_ERGO_DSPARK_REJ_CUT", 10.0),
+             .dspark_rej_conf = envFloatDefault("TF_ERGO_DSPARK_REJ_CONF", 1.0),
++            .c1_reach = envBoolDefault("TF_ERGO_C1_REACH", true),
++            .c1_ab = envBoolDefault("TF_ERGO_C1_AB", false),
+             .tree_enable = envBoolDefault("TF_ERGO_TREE", true),
+             .tree_alpha = envFloatDefault("TF_ERGO_TREE_ALPHA", 0.58),
+             .tree_beta = envFloatDefault("TF_ERGO_TREE_BETA", 0.85),
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -95,6 +95,7 @@
+ 
+ /// Drafts the backend holds for the stream's next round; a tree keeps its tokens and parents on the host.
+ pub const Held = struct {
++    prepriced: bool = false, // lone lazy tree already trimmed to its marginal row budget
+     count: u32,
+     tokens: ?[]u32 = null,
+     parents: ?[]i32 = null,
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -21,6 +21,7 @@
+ 
+ /// One stream's window as planned, then as allocated (Python's plan lists).
+ pub const Plan = struct {
++    prepriced: bool = false,
+     stream: *Stream,
+     position: u64, // the stream's cache length when the round started
+     kind: Kind,
+@@ -99,6 +100,7 @@
+                 if (e.backend.lazy_tree and p.held > 0) if (e.backend.vtable.tree) |tree| {
+                     if (try tree(e.backend.ptr, s, a)) |held| {
+                         p.held = 0;
++                        p.prepriced = held.prepriced;
+                         if (held.tokens) |t| p.tokens = t;
+                         if (held.parents) |parents| {
+                             if (!accept.isChain(parents)) p.parents = parents;
+@@ -332,6 +334,14 @@
+         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
+     else
+         try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else (e.rule.row_cost.extraMs(plans.len, anySampled(plans)) + e.rule.verifySlopeMs(plans.len, anySampled(plans), any_long)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
++    // Keep the backend's priced prefix only for an unmodified lone tree.
++    // Shared batches, grafts, copies and constrained windows use normal pricing.
++    if (plans.len == 1 and plans[0].prepriced and plans[0].kind == .head and
++        !plans[0].context_copy and plans[0].branch_from == 0 and plans[0].stream.grammar == null and
++        !explicit and !live and plans[0].count() < e.cfg.batch_rows)
++    {
++        counts[0] = @intCast(plans[0].count());
++    }
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;

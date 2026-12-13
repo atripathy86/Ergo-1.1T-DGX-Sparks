@@ -1,0 +1,11 @@
+/.state/
+/logs/
+/.env
+/key
+/scripts/local.sh
+/HANDOFF.md
+/handoff_v*.md
+/docs/
+/prompts/
+/scripts/opt_*.sh
+/scripts/prompt_decode_prose_t1.md

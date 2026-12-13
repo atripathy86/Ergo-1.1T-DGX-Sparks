@@ -1,0 +1,12 @@
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -4942,7 +4942,8 @@
+         const uint32_t* tile_base = wstage(i & (STAGES - 1));
+         if (i + PRE < per_warp) issue_tile((i + PRE) & (STAGES - 1), i + PRE);
+         else tf_common::cp_commit();
+-        const int k = i * 16;
++        // Match the weight tile and the lane pair within each 16-element MMA input.
++        const int k = (kt0 + i) * 16 + 2 * t;
+         uint32_t a[4] = {0u, 0u, 0u, 0u};
+         if (is_g0) {
+             a[0] = *reinterpret_cast<const uint32_t*>(xp + k);

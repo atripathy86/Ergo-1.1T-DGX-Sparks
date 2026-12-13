@@ -1,0 +1,240 @@
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index b28fd8df..5c57e7ac 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -22,7 +22,7 @@ const Args = cuda.Args;
+ pub const NUM_LAYERS: usize = 5;
+ pub const NUM_TAPS: usize = 5;
+ pub const TAPS = [NUM_TAPS]usize{ 1, 16, 31, 46, 61 };
+-pub const BLOCK: usize = 8; // 1 anchor + 7 draft positions
++pub const BLOCK: usize = 9; // 1 anchor + 8 draft positions (num_speculative_tokens = 8)
+ pub const DRAFTS: usize = BLOCK - 1;
+ pub const MASK_TOKEN_ID: i64 = 4;
+ pub const WINDOW: usize = 32768;
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 55c46072..a0395515 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -21,7 +21,7 @@ const Args = cuda.Args;
+ 
+ pub const MAX_ROWS: usize = 2048; // 2048-row prefill chunks for 64-member EXL3 prompt tiling
+ pub const PROMPT_THRESH: usize = 256; // rows >= PROMPT_THRESH use 64-member tiled EXL3 prompt kernels
+-pub const MAX_DECODE_ROWS: usize = 32;
++pub const MAX_DECODE_ROWS: usize = 36; // >= 4 slots x 9 rows (1 pending + 8 drafts)
+ pub const CK: usize = 256;
+ pub const LOCAL_CK: usize = 64;
+ pub const LOCAL_NCH: usize = 8; // 512 / 64 = 8 chunks for fast TC local decode
+diff --git a/zig/src/families/ergo/load.zig b/zig/src/families/ergo/load.zig
+index aeb44cac..def5bf21 100644
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -185,22 +185,46 @@ fn uploadDense(ar: *Arena, gpa: std.mem.Allocator, q8_buf: *std.ArrayList(i8), s
+     const src = std.mem.bytesAsSlice(u16, bf16_bytes);
+     const dst = q8_buf.items;
+     const scales = sc_buf.items;
+-    for (0..rows) |r| {
+-        const base = r * cols;
+-        var amax: f32 = 0.0;
+-        for (0..cols) |c| {
+-            const v: f32 = @bitCast(@as(u32, src[base + c]) << 16);
+-            const av = @abs(v);
+-            if (av > amax) amax = av;
++    const Worker = struct {
++        fn run(s_src: []align(1) const u16, s_dst: []i8, s_sc: []f32, r0: usize, r1: usize, ncols: usize) void {
++            for (r0..r1) |r| {
++                const base = r * ncols;
++                var amax: f32 = 0.0;
++                for (0..ncols) |c| {
++                    const v: f32 = @bitCast(@as(u32, s_src[base + c]) << 16);
++                    const av = @abs(v);
++                    if (av > amax) amax = av;
++                }
++                const scale = if (amax > 0.0) amax / 127.0 else 1.0;
++                const inv = if (amax > 0.0) 127.0 / amax else 0.0;
++                s_sc[r] = scale;
++                for (0..ncols) |c| {
++                    const v: f32 = @bitCast(@as(u32, s_src[base + c]) << 16);
++                    const q = @round(v * inv);
++                    const clamped = std.math.clamp(q, -127.0, 127.0);
++                    s_dst[base + c] = @intFromFloat(clamped);
++                }
++            }
+         }
+-        const scale = if (amax > 0.0) amax / 127.0 else 1.0;
+-        const inv = if (amax > 0.0) 127.0 / amax else 0.0;
+-        scales[r] = scale;
+-        for (0..cols) |c| {
+-            const v: f32 = @bitCast(@as(u32, src[base + c]) << 16);
+-            const q = @round(v * inv);
+-            const clamped = std.math.clamp(q, -127.0, 127.0);
+-            dst[base + c] = @intFromFloat(clamped);
++    };
++    const nthreads: usize = if (rows >= 1024) 8 else 1;
++    if (nthreads == 1) {
++        Worker.run(src, dst, scales, 0, rows, cols);
++    } else {
++        var threads: [8]?std.Thread = @splat(null);
++        const chunk = (rows + nthreads - 1) / nthreads;
++        for (0..nthreads) |ti| {
++            const r0 = ti * chunk;
++            const r1 = @min(rows, r0 + chunk);
++            if (r0 < r1) {
++                threads[ti] = std.Thread.spawn(.{}, Worker.run, .{ src, dst, scales, r0, r1, cols }) catch blk: {
++                    Worker.run(src, dst, scales, r0, r1, cols);
++                    break :blk null;
++                };
++            }
++        }
++        for (threads) |mt| {
++            if (mt) |t| t.join();
+         }
+     }
+     return .{
+@@ -302,9 +326,15 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, model_dir
+     defer core.checkpoint.freeShardFiles(gpa, files);
+ 
+     const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-    for (files, 0..) |path, fi| {
+-        var sf = try core.safetensors.File.open(gpa, io, path);
+-        defer sf.closeCopied(io);
++    var pf = ShardPrefetcher.init(gpa, io, files, rank * E, (rank + 1) * E);
++    pf.start();
++    defer pf.deinit();
++    for (0..files.len) |fi| {
++        var sf = try pf.take(fi);
++        defer {
++            sf.closeCopied(io);
++            pf.release(fi);
++        }
+ 
+         if (opt.log and (fi == 0 or (fi + 1) % 10 == 0 or fi + 1 == files.len)) {
+             std.log.info("ergo load: shard {d}/{d} ({d:.2} GiB uploaded, dense={s})", .{
+@@ -544,3 +574,115 @@ fn transposeSliceColsBf16(gpa: std.mem.Allocator, dst: *std.ArrayList(u8), src:
+         }
+     }
+ }
++
++/// Bounded 4-thread shard prefetcher: opens and page-faults only this rank's tensors up to 4 shards ahead,
++/// overlapping NFSv4.2 reads with GPU uploads and CPU Q8 quantization while keeping page-cache usage bounded.
++const ShardPrefetcher = struct {
++    const PREFETCH: usize = 4;
++
++    const Slot = struct {
++        state: std.atomic.Value(u8) = .init(0), // 0=empty, 1=ready, 2=err
++        sf: ?core.safetensors.File = null,
++    };
++
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    files: []const []const u8,
++    e_lo: usize,
++    e_hi: usize,
++    slots: [PREFETCH]Slot = @splat(.{}),
++    stop: std.atomic.Value(bool) = .init(false),
++    threads: [PREFETCH]?std.Thread = @splat(null),
++
++    fn init(gpa: std.mem.Allocator, io: std.Io, files: []const []const u8, e_lo: usize, e_hi: usize) ShardPrefetcher {
++        return .{
++            .gpa = gpa,
++            .io = io,
++            .files = files,
++            .e_lo = e_lo,
++            .e_hi = e_hi,
++        };
++    }
++
++    fn start(pf: *ShardPrefetcher) void {
++        const nw = @min(PREFETCH, pf.files.len);
++        for (0..nw) |wi| {
++            pf.threads[wi] = std.Thread.spawn(.{}, workerMain, .{ pf, wi }) catch null;
++        }
++    }
++
++    fn deinit(pf: *ShardPrefetcher) void {
++        pf.stop.store(true, .release);
++        for (pf.threads) |mt| {
++            if (mt) |t| t.join();
++        }
++        for (&pf.slots) |*sl| {
++            if (sl.sf) |*sf| {
++                sf.closeCopied(pf.io);
++                sl.sf = null;
++            }
++        }
++    }
++
++    fn workerMain(pf: *ShardPrefetcher, wi: usize) void {
++        var fi: usize = wi;
++        while (fi < pf.files.len and !pf.stop.load(.acquire)) : (fi += PREFETCH) {
++            while (pf.slots[wi].state.load(.acquire) != 0) {
++                if (pf.stop.load(.acquire)) return;
++                std.Io.sleep(pf.io, .fromMilliseconds(1), .awake) catch {};
++            }
++            var sf = core.safetensors.File.open(pf.gpa, pf.io, pf.files[fi]) catch {
++                pf.slots[wi].state.store(2, .release);
++                return;
++            };
++            touchRankPages(&sf, pf.e_lo, pf.e_hi);
++            pf.slots[wi].sf = sf;
++            pf.slots[wi].state.store(1, .release);
++        }
++    }
++
++    fn touchRankPages(sf: *const core.safetensors.File, e_lo: usize, e_hi: usize) void {
++        var acc: u8 = 0;
++        for (sf.names.keys()) |name| {
++            if (std.mem.startsWith(u8, name, "model.layers.")) {
++                if (std.mem.indexOf(u8, name, ".experts.")) |ep| {
++                    const rest = name[ep + ".experts.".len ..];
++                    if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
++                        const e_id = std.fmt.parseInt(usize, rest[0..dot], 10) catch continue;
++                        if (e_id < e_lo or e_id >= e_hi) continue;
++                    }
++                }
++            }
++            const t = sf.get(name) orelse continue;
++            var off: usize = 0;
++            while (off < t.bytes.len) : (off += 4096) {
++                acc ^= t.bytes[off];
++            }
++        }
++        std.mem.doNotOptimizeAway(acc);
++    }
++
++    fn take(pf: *ShardPrefetcher, fi: usize) !core.safetensors.File {
++        const wi = fi % PREFETCH;
++        if (pf.threads[wi] == null) {
++            return core.safetensors.File.open(pf.gpa, pf.io, pf.files[fi]);
++        }
++        while (true) {
++            const st = pf.slots[wi].state.load(.acquire);
++            if (st == 1) {
++                const sf = pf.slots[wi].sf.?;
++                pf.slots[wi].sf = null;
++                return sf;
++            }
++            if (st == 2) return error.ShardPrefetchFailed;
++            std.Io.sleep(pf.io, .fromMilliseconds(1), .awake) catch {};
++        }
++    }
++
++    fn release(pf: *ShardPrefetcher, fi: usize) void {
++        const wi = fi % PREFETCH;
++        if (pf.threads[wi] != null) {
++            pf.slots[wi].state.store(0, .release);
++        }
++    }
++};
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index a8c929fa..6f3d1f20 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -67,7 +67,7 @@ const Lane = struct {
+     nheld: u32 = 0,
+ };
+ 
+-const draft_prior = [dspark.DRAFTS]f64{ 0.85, 0.78, 0.72, 0.66, 0.60, 0.54, 0.48 };
++const draft_prior = [dspark.DRAFTS]f64{ 0.85, 0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.42 };
+ 
+ const ring = 1024;
+ 

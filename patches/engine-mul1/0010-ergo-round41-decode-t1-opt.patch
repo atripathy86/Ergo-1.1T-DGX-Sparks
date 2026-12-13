@@ -1,0 +1,414 @@
+diff --git a/zig/kernels/cuda/ergo/dspark.cu b/zig/kernels/cuda/ergo/dspark.cu
+index 3abaed1c..7fe2b2dd 100644
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -988,6 +988,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) ergo_dspark_attn_fp8_tc(
+         }
+         p_ring += 32;
+         if (p_ring >= ring) p_ring -= ring;
++        if (has_next) __syncthreads();
+     }
+ 
+     if (!warp_live) return;
+diff --git a/zig/src/families/ergo/dspark.zig b/zig/src/families/ergo/dspark.zig
+index 10bce4fc..76feac7d 100644
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -174,8 +174,10 @@ pub const Drafter = struct {
+     mask_emb: u64 = 0, // [H] F32
+     inv_freq: u64 = 0, // [64] F32
+ 
+-    // Per-layer BF16 or Scaled FP8 E4M3 KV ring: [slots, RING, local_kv_heads, 128]
++    // Per-layer BF16 or Scaled FP8 E4M3 KV ring: [slots, dr.ring, local_kv_heads, 128]
+     fp8_kv: bool = false,
++    window: usize = WINDOW,
++    ring: usize = RING,
+     kc: [NUM_LAYERS]u64 = @splat(0),
+     ks: [NUM_LAYERS]u64 = @splat(0),
+     vc: [NUM_LAYERS]u64 = @splat(0),
+@@ -545,11 +547,16 @@ pub const Drafter = struct {
+         }
+         dr.has_conf = (dr.conf_w != 0) and envBoolDefault("TF_ERGO_DSPARK_CONF", true);
+ 
+-        // Allocate BF16 or Scaled FP8 E4M3 KV ring: [slots, RING, local_kv_heads, 128] per layer
++        // Allocate BF16 or Scaled FP8 E4M3 KV ring: [slots, dr.ring, local_kv_heads, 128] per layer
++        const req_win_i: i32 = envIntDefault("TF_ERGO_DSPARK_WINDOW", @intCast(WINDOW));
++        const req_win: usize = @intCast(@max(4096, req_win_i));
++        const clamped_win: usize = @min(req_win, @max(4096, m.context));
++        dr.window = (clamped_win + 127) & ~@as(usize, 127);
++        dr.ring = dr.window + 5120; // >= window + MAX_ROWS (4096) + DRAFT_BLOCK (8)
+         const kv_before = dr.arena.total;
+         if (dr.fp8_kv) {
+-            const kv_e_bytes = m.slots * RING * local_kv;
+-            const kv_s_bytes = m.slots * RING * v.n_kv_heads * 4;
++            const kv_e_bytes = m.slots * dr.ring * local_kv;
++            const kv_s_bytes = m.slots * dr.ring * v.n_kv_heads * 4;
+             for (0..NUM_LAYERS) |li| {
+                 dr.kc[li] = try dr.arena.zeros(kv_e_bytes);
+                 dr.ks[li] = try dr.arena.zeros(kv_s_bytes);
+@@ -557,7 +564,7 @@ pub const Drafter = struct {
+                 dr.vs[li] = try dr.arena.zeros(kv_s_bytes);
+             }
+         } else {
+-            const kv_layer_bytes = m.slots * RING * local_kv * 2;
++            const kv_layer_bytes = m.slots * dr.ring * local_kv * 2;
+             for (0..NUM_LAYERS) |li| {
+                 dr.kc[li] = try dr.arena.zeros(kv_layer_bytes);
+                 dr.vc[li] = try dr.arena.zeros(kv_layer_bytes);
+@@ -634,13 +641,15 @@ pub const Drafter = struct {
+         const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
+         if (rank == 0) {
+             const qlabel = if (use_lmhead_q4) (if (fc_q8) "q4+fcq8+lmq4+fused+tc" else "q4+lmq4+fused+tc") else if (use_q4) "q4+fused+tc" else if (use_q8) "q8+fused+tc" else "bf16+fused+tc";
+-            std.log.info("ergo dspark: loaded {s} in {d:.2}s ({d:.2} GiB total, {s}, {d:.2} GiB {s} KV, draft_block={d}, verify_block={d}, causal={s}, conf_head={s}, tap_shift={d})", .{
++            std.log.info("ergo dspark: loaded {s} in {d:.2}s ({d:.2} GiB total, {s}, {d:.2} GiB {s} KV, win={d}, ring={d}, draft_block={d}, verify_block={d}, causal={s}, conf_head={s}, tap_shift={d})", .{
+                 dir,
+                 dt,
+                 @as(f64, @floatFromInt(dr.arena.total)) / (1 << 30),
+                 qlabel,
+                 @as(f64, @floatFromInt(dr.kv_bytes)) / (1 << 30),
+                 if (dr.fp8_kv) "FP8" else "BF16",
++                dr.window,
++                dr.ring,
+                 DRAFT_BLOCK,
+                 BLOCK,
+                 if (dr.is_causal) "on" else "off",
+@@ -833,7 +842,7 @@ pub const Drafter = struct {
+             a.add(ci(n_rows));
+             a.add(ci(0));
+             a.add(ci(v.n_kv_heads));
+-            a.add(ci(RING));
++            a.add(ci(dr.ring));
+             a.add(RMS_EPS);
+             try cuda.launch.launch(if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(n_rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+         }
+@@ -907,7 +916,7 @@ pub const Drafter = struct {
+             a.add(ci(rows));
+             a.add(ci(0));
+             a.add(ci(v.n_kv_heads));
+-            a.add(ci(RING));
++            a.add(ci(dr.ring));
+             a.add(RMS_EPS);
+             try cuda.launch.launch(if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u(rows), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, wkv_s, &a);
+         }
+@@ -1019,7 +1028,7 @@ pub const Drafter = struct {
+                 a.add(ci(n));
+                 a.add(ci(v.n_heads));
+                 a.add(ci(v.n_kv_heads));
+-                a.add(ci(RING));
++                a.add(ci(dr.ring));
+                 a.add(RMS_EPS);
+                 try cuda.launch.launch(if (dr.fp8_kv) dr.f_qk_rope_fp8 else dr.f_qk_rope, .{ .grid = .{ .x = u(v.n_heads + v.n_kv_heads), .y = u(n), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+             }
+@@ -1039,8 +1048,8 @@ pub const Drafter = struct {
+                 a.add(ci(K));
+                 a.add(ci(v.n_heads));
+                 a.add(ci(v.n_kv_heads));
+-                a.add(ci(WINDOW));
+-                a.add(ci(RING));
++                a.add(ci(dr.window));
++                a.add(ci(dr.ring));
+                 a.add(ci(nch));
+                 a.add(scale);
+                 a.add(ci(if (dr.is_causal) 1 else 0));
+@@ -1722,11 +1731,11 @@ pub const Drafter = struct {
+         if (src_slot == dst_slot or at == 0) return;
+         const v = dr.m.w.view;
+         const local_kv = v.n_kv_heads * dr.m.w.cfg.head_dim;
+-        const n_pos = @min(at, RING);
++        const n_pos = @min(at, dr.ring);
+         if (dr.fp8_kv) {
+-            const slot_e = RING * local_kv;
++            const slot_e = dr.ring * local_kv;
+             const copy_e = n_pos * local_kv;
+-            const slot_s = RING * v.n_kv_heads * 4;
++            const slot_s = dr.ring * v.n_kv_heads * 4;
+             const copy_s = n_pos * v.n_kv_heads * 4;
+             for (0..NUM_LAYERS) |li| {
+                 try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.kc[li] + dst_slot * slot_e, dr.kc[li] + src_slot * slot_e, copy_e, s.handle), "dspark copy kc");
+@@ -1735,7 +1744,7 @@ pub const Drafter = struct {
+                 try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.vs[li] + dst_slot * slot_s, dr.vs[li] + src_slot * slot_s, copy_s, s.handle), "dspark copy vs");
+             }
+         } else {
+-            const slot_bytes = RING * local_kv * 2;
++            const slot_bytes = dr.ring * local_kv * 2;
+             const copy_bytes = n_pos * local_kv * 2;
+             for (0..NUM_LAYERS) |li| {
+                 try dr.d.check(dr.d.api.cuMemcpyDtoDAsync_v2(dr.kc[li] + dst_slot * slot_bytes, dr.kc[li] + src_slot * slot_bytes, copy_bytes, s.handle), "dspark copy kc");
+diff --git a/zig/src/families/ergo/forward.zig b/zig/src/families/ergo/forward.zig
+index 85665188..a6b9fb4b 100644
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -241,6 +241,7 @@ pub const Model = struct {
+     s_aux_dec: Stream, // normal-priority stream for decode shared-expert overlap (avoids preempting EXL3!)
+     ev_fork: cuda.Event,
+     ev_join: cuda.Event,
++    ev_sh_dn: cuda.Event,
+     ev_ar_start: cuda.Event,
+     ev_ar_done: cuda.Event,
+     ev_mb1_ar_done: cuda.Event,
+@@ -452,6 +453,7 @@ pub const Model = struct {
+     up_k6_sk: bool = true,
+     up_k6_sk_max: usize = 6,
+     dn_k6_wk4_min: usize = 3,
++    defer_sh_dn: usize = 2,
+     tp4_split_qkv: bool = true,
+     tp4_pp_min_rows: usize = 0,
+     tp4_rowq_ffn: bool = true,
+@@ -583,6 +585,7 @@ pub const Model = struct {
+         m.up_k6_sk = envBoolDefault("TF_ERGO_UP_K6_SK", true);
+         m.up_k6_sk_max = envUsizeDefault("TF_ERGO_UP_K6_SK_MAX", 6);
+         m.dn_k6_wk4_min = envUsizeDefault("TF_ERGO_DN_K6_WK4_MIN", 3);
++        m.defer_sh_dn = envUsizeDefault("TF_ERGO_DEFER_SH_DN", 2);
+         m.tp4_split_qkv = envBoolDefault("TF_ERGO_TP4_SPLIT_QKV", true);
+         m.tp4_pp_min_rows = envUsizeDefault("TF_ERGO_TP4_PP_MIN_ROWS", 0);
+         m.tp4_rowq_ffn = envBoolDefault("TF_ERGO_TP4_ROWQ_FFN", true);
+@@ -701,6 +704,8 @@ pub const Model = struct {
+         errdefer m.ev_fork.deinit();
+         m.ev_join = try cuda.Event.init(d, false);
+         errdefer m.ev_join.deinit();
++        m.ev_sh_dn = try cuda.Event.init(d, false);
++        errdefer m.ev_sh_dn.deinit();
+         m.ev_ar_start = try cuda.Event.init(d, false);
+         errdefer m.ev_ar_start.deinit();
+         m.ev_ar_done = try cuda.Event.init(d, false);
+@@ -1050,6 +1055,7 @@ pub const Model = struct {
+         m.ev_mb1_ar_done.deinit();
+         m.ev_ar_done.deinit();
+         m.ev_ar_start.deinit();
++        m.ev_sh_dn.deinit();
+         m.ev_join.deinit();
+         m.ev_fork.deinit();
+         m.s_aux_dec.deinit();
+@@ -6717,6 +6723,7 @@ pub const Model = struct {
+                     (prefill_slot == null and m.decode_overlap and (2 * rows * H * 2 > m.roce_max_bytes or rows >= m.decode_shared_ar_min_rows))
+                 );
+                 const do_overlap = (prefill_slot != null) or m.decode_overlap;
++                const defer_sh_dn = (m.defer_sh_dn > 0) and (prefill_slot == null) and !fast_prompt and fast_spec and do_overlap and use_hs_np and !overlap_shared_ar and !nonpipe_sh_w8a8;
+                 const shared_dst = m.b.partial + rows * H * 2;
+                 const sh_stream = if (do_overlap) (if (prefill_slot != null) m.s_aux else m.s_aux_dec) else s;
+                 if (do_overlap) {
+@@ -6745,9 +6752,11 @@ pub const Model = struct {
+                     } else {
+                         try m.runDenseActEx(sh_stream, m.b.normed, L.shared_up_t, m.b.ffn_act, rows, v.shared_inter, H, .bf16, true, !do_overlap);
+                     }
+-                    try m.runDenseActEx(sh_stream, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false, !do_overlap);
++                    if (!defer_sh_dn) {
++                        try m.runDenseActEx(sh_stream, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false, !do_overlap);
++                    }
+                 }
+-                if (do_overlap) {
++                if (do_overlap and !defer_sh_dn) {
+                     if (overlap_shared_ar) {
+                         const sh_bytes = rows * H * 2;
+                         if (prefill_slot == null and m.w.world == 4 and sh_bytes <= m.roce_max_bytes) {
+@@ -7128,6 +7137,12 @@ pub const Model = struct {
+                         }
+                         const xd_up_dst: u64 = if (use_hs_np) (m.b.xd + m.w.rank * P * I * 2) else m.b.xd;
+                         const h_loc_dec: usize = H / 4;
++                        if (defer_sh_dn and m.defer_sh_dn == 1) {
++                            try m.ev_sh_dn.record(s);
++                            try sh_stream.wait(m.ev_sh_dn);
++                            try m.runDenseActEx(sh_stream, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false, false);
++                            try m.ev_join.record(sh_stream);
++                        }
+                         if (rows == 1) {
+                             // Fused C=1 up_k{4,6} (R38: K2=6 Split-K=2 W=4 STAGES=4 4 CTAs/SM) + fused down_proj (K2=6 -> BF16 ey!)
+                             if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and (H & 127) == 0) {
+@@ -7168,11 +7183,19 @@ pub const Model = struct {
+                             }
+                             if (do_prof) try pev[7].record(s);
+                             if (use_hs_np) {
++                                if (defer_sh_dn and m.defer_sh_dn >= 2) {
++                                    try m.ev_sh_dn.record(s);
++                                }
+                                 if (hs_roce_fused) {
+                                     try m.roce_multi.?.ergoTp4AgXd(m.b.xd, rows, I, top_k, s.handle);
+                                 } else {
+                                     try m.comm.?.allGather(xd_up_dst, m.b.xd, P * I, .bf16, s.handle);
+                                 }
++                                if (defer_sh_dn and m.defer_sh_dn >= 2) {
++                                    try sh_stream.wait(m.ev_sh_dn);
++                                    try m.runDenseActEx(sh_stream, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false, false);
++                                    try m.ev_join.record(sh_stream);
++                                }
+                                 if (L.experts.uniform_dn_k2 == 5 and m.k5_r1_opt) {
+                                     var a: Args = .{};
+                                     a.add(m.b.xd);
+@@ -7243,11 +7266,19 @@ pub const Model = struct {
+                             }
+                             if (do_prof) try pev[7].record(s);
+                             if (use_hs_np) {
++                                if (defer_sh_dn and m.defer_sh_dn >= 2) {
++                                    try m.ev_sh_dn.record(s);
++                                }
+                                 if (hs_roce_fused) {
+                                     try m.roce_multi.?.ergoTp4AgXd(m.b.xd, rows, I, top_k, s.handle);
+                                 } else {
+                                     try m.comm.?.allGather(xd_up_dst, m.b.xd, P * I, .bf16, s.handle);
+                                 }
++                                if (defer_sh_dn and m.defer_sh_dn >= 2) {
++                                    try sh_stream.wait(m.ev_sh_dn);
++                                    try m.runDenseActEx(sh_stream, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false, false);
++                                    try m.ev_join.record(sh_stream);
++                                }
+                                 var a: Args = .{};
+                                 a.add(m.b.xd);
+                                 a.add(L.experts.dn_ptrs);
+@@ -7321,11 +7352,19 @@ pub const Model = struct {
+                             }
+                             if (do_prof) try pev[7].record(s);
+                             if (use_hs_np) {
++                                if (defer_sh_dn and m.defer_sh_dn >= 2) {
++                                    try m.ev_sh_dn.record(s);
++                                }
+                                 if (hs_roce_fused) {
+                                     try m.roce_multi.?.ergoTp4AgXd(m.b.xd, rows, I, top_k, s.handle);
+                                 } else {
+                                     try m.comm.?.allGather(xd_up_dst, m.b.xd, P * I, .bf16, s.handle);
+                                 }
++                                if (defer_sh_dn and m.defer_sh_dn >= 2) {
++                                    try sh_stream.wait(m.ev_sh_dn);
++                                    try m.runDenseActEx(sh_stream, m.b.ffn_act, L.shared_down_t, shared_dst, rows, H, v.shared_inter, .bf16, false, false);
++                                    try m.ev_join.record(sh_stream);
++                                }
+                                 if (rows <= 15) {
+                                     var a: Args = .{};
+                                     a.add(m.b.xd);
+@@ -8282,7 +8321,7 @@ pub const Model = struct {
+             .n_kv_heads = @intCast(m.w.view.n_kv_heads),
+             .t_global_cap = @intCast(m.context),
+             .t_local_ring = @intCast(LOCAL_RING),
+-            .d_ring = @intCast(dspark.RING),
++            .d_ring = if (m.dr) |dr| @intCast(dr.ring) else @intCast(dspark.RING),
+         };
+         for (0..n_layers) |li| {
+             desc.t_kc[li] = m.kv[li].kc;
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index 28873e28..5bfaa445 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -129,6 +129,7 @@ pub const Lanes = struct {
+     conf_cal: bool = false,
+     conf_cal_greedy: bool = false,
+     cal_coherent: bool = false,
++    cal_direct: bool = true,
+     alloc_shared_drafts: bool = false,
+     plain_guard: bool = false,
+     adaptive_k: bool = true,
+@@ -420,10 +421,9 @@ pub const Lanes = struct {
+             try l.e.forwardGreedy(rows[0..ww]);
+         }
+ 
+-        // R25/R27: Interleaved paired ABBA blocks across w1..w7 (1<->2 .. 6<->7) with n_pairs=4
+-        // eliminates boot-to-boot w4..w7 routing variance that distorted C=1 Prose allocator cutoffs!
++        // R41: Direct non-cumulative trimmed-mean timing across w1..w9 (eliminates +4..5.5 ms 6-hop paired drift!)
+         var paired_ms = [7]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+-        {
++        if (!l.cal_direct) {
+             const n_pairs: usize = 4;
+             for ([_]usize{ 4, 5, 6, 7 }) |ww| {
+                 if (ww > max_window or ww > fwd.MAX_DECODE_ROWS) continue;
+@@ -490,18 +490,26 @@ pub const Lanes = struct {
+ 
+         l.ncosts = 0;
+         var prev_ms: f64 = 0.0;
++        var raw_w9: [9]f64 = @splat(0.0);
+         for (win_widths) |w| {
+             if (w > max_window or w > fwd.MAX_DECODE_ROWS) continue;
+-            const measured = if (w <= 7) paired_ms[w - 1] else blk: {
++            const measured = if (!l.cal_direct and w <= 7) paired_ms[w - 1] else blk: {
+                 for (0..w) |j| rows[j] = .{ .slot = 0, .pos = @intCast(64 + j), .token = 0 };
+-                const reps: usize = if (w <= dspark.BLOCK) 9 else 7;
+-                break :blk try l.timeForward(io, rows[0..w], 2, reps, &rng, V);
++                const warm: usize = if (w <= dspark.BLOCK) 3 else 2;
++                const reps: usize = if (w <= dspark.BLOCK) 11 else 7;
++                break :blk try l.timeForward(io, rows[0..w], warm, reps, &rng, V);
+             };
++            if (w >= 1 and w <= 9) raw_w9[w - 1] = measured;
+             const ms = @max(prev_ms, measured);
+             prev_ms = ms;
+             l.costs[l.ncosts] = .{ .width = @intCast(w), .ms = ms };
+             l.ncosts += 1;
+         }
++        if (l.cal_direct) {
++            std.log.info("ergo costs raw (direct): w1={d:.2} w2={d:.2} w3={d:.2} w4={d:.2} w5={d:.2} w6={d:.2} w7={d:.2} w8={d:.2} w9={d:.2} ms", .{
++                raw_w9[0], raw_w9[1], raw_w9[2], raw_w9[3], raw_w9[4], raw_w9[5], raw_w9[6], raw_w9[7], raw_w9[8],
++            });
++        }
+         smoothConcaveMonotone(l.costs[0..l.ncosts]);
+         // Fill intermediate widths 10..15 by linear interpolation so family_costs is dense across 1..max_window (context copies).
+         if (l.ncosts >= 2 and l.costs[l.ncosts - 1].width == max_window) {
+@@ -702,7 +710,12 @@ pub const Lanes = struct {
+                     std.log.info("ergo dspark causal K costs (S{d}): K4={d:.2} K6={d:.2} K8={d:.2} ms", .{ ns_k, dk4, dk6, draft_s_ms[ns_k - 1] });
+                 }
+             }
+-            l.draft_ms = if (l.adaptive_k_samp and e.dr.?.is_causal and l.ak_k6 > 0.0 and draft_k6_ms > 0.0) draft_k6_ms else draft_s_ms[0];
++            l.draft_ms = if (l.adaptive_k_samp and e.dr.?.is_causal and l.ak_c1 and draft_k4_ms > 0.0 and draft_k6_ms > 0.0)
++                (0.45 * draft_k4_ms + 0.35 * draft_k6_ms + 0.20 * draft_s_ms[0])
++            else if (l.adaptive_k_samp and e.dr.?.is_causal and l.ak_k6 > 0.0 and draft_k6_ms > 0.0)
++                draft_k6_ms
++            else
++                draft_s_ms[0];
+             // Use active S2 draft cost (K4 when adaptive_k_samp is enabled) for shared pricing
+             l.shared_draft_ms = if (max_s_time >= 2)
+                 (if (l.adaptive_k_samp and e.dr.?.is_causal and s2_k4_ms > 0.0) s2_k4_ms else draft_s_ms[1])
+@@ -1349,7 +1362,15 @@ pub const Lanes = struct {
+         if (max_nodes <= 1) return null;
+ 
+         // Concurrency-aware (C=1 vs C=2 vs C>=3) + long-context (>4K) calibrated sibling pricing
+-        const n_lanes = l.lanes.count();
++        // R41: Count only active decoding lanes (excludes streams still prefilling or already finished/draining!)
++        var active_lanes: usize = 0;
++        var lit = l.lanes.iterator();
++        while (lit.next()) |ent| {
++            const st = ent.key_ptr.*;
++            const ln = ent.value_ptr.*;
++            if (!st.finished and ln.filled >= st.prompt().len) active_lanes += 1;
++        }
++        const n_lanes = @max(@as(usize, 1), active_lanes);
+         const is_c4 = (n_lanes >= 3);
+         const is_c2 = (n_lanes == 2);
+         const alpha: f64 = if (is_c4) l.tree_alpha_c4 else if (is_c2) l.tree_alpha_sh else l.tree_alpha;
+@@ -1453,7 +1474,8 @@ pub const Lanes = struct {
+             const rem = @max(0.0, 1.0 - p0 - r_x1);
+             const r_x2 = if (l.tree_x2_q) blk: {
+                 const qs2 = std.math.clamp(@as(f64, alt0.q_share2), 0.0, 1.0);
+-                break :blk @min(rem, (1.0 - p0) * @min(cap, q_gamma * @as(f64, l.tree_x2_gamma) * qs2));
++                const q2_term = if (q_pow == 1.0) qs2 else std.math.pow(f64, qs2, q_pow);
++                break :blk @min(rem, (1.0 - p0) * @min(cap, q_gamma * @as(f64, l.tree_x2_gamma) * q2_term));
+             } else blk: {
+                 const raw_r2 = p0 * @exp(-alpha * @as(f64, alt0.d2)) * @as(f64, l.tree_beta2);
+                 break :blk @min(rem * cap, raw_r2);
+@@ -1807,6 +1829,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .conf_cal = envBoolDefault("TF_ERGO_CONF_CAL", false),
+             .conf_cal_greedy = envBoolDefault("TF_ERGO_CONF_CAL_GREEDY", false),
+             .cal_coherent = envBoolDefault("TF_ERGO_CAL_COHERENT", false),
++            .cal_direct = envBoolDefault("TF_ERGO_CAL_DIRECT", true),
+             .alloc_shared_drafts = envBoolDefault("TF_ERGO_ALLOC_SHARED_DRAFTS", false),
+             .plain_guard = envBoolDefault("TF_ERGO_PLAIN_GUARD", false),
+             .adaptive_k = envBoolDefault("TF_ERGO_DSPARK_ADAPTIVE_K", true),
+@@ -1836,8 +1859,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .tree_alpha_c4 = envFloatDefault("TF_ERGO_TREE_ALPHA_C4", 0.75),
+             .tree_beta_c4 = envFloatDefault("TF_ERGO_TREE_BETA_C4", 0.72),
+             .tree_cap_c4 = envFloatDefault("TF_ERGO_TREE_CAP_C4", 0.46),
+-            .tree_long_boost = envFloatDefault("TF_ERGO_TREE_LONG_BOOST", 1.24),
+-            .tree_long_boost_sh = envFloatDefault("TF_ERGO_TREE_LONG_BOOST_SH", 1.12),
++            .tree_long_boost = envFloatDefault("TF_ERGO_TREE_LONG_BOOST", 1.12),
++            .tree_long_boost_sh = envFloatDefault("TF_ERGO_TREE_LONG_BOOST_SH", 1.08),
+             .tree_q_blend = envFloatDefault("TF_ERGO_TREE_Q_BLEND", 1.00),
+             .tree_q_gamma = envFloatDefault("TF_ERGO_TREE_Q_GAMMA", 0.70),
+             .tree_q_gamma_sh = envFloatDefault("TF_ERGO_TREE_Q_GAMMA_SH", 0.65),
+@@ -1853,10 +1876,10 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .tree_x1bc = envBoolDefault("TF_ERGO_TREE_X1BC", true),
+             .tree_axb = envBoolDefault("TF_ERGO_TREE_AXB", true),
+             .tree_abx = envBoolDefault("TF_ERGO_TREE_ABX", true),
+-            .tree_x1b_scale = envFloatDefault("TF_ERGO_TREE_X1B_SCALE", 1.12),
++            .tree_x1b_scale = envFloatDefault("TF_ERGO_TREE_X1B_SCALE", 1.08),
+             .tree_x1b_scale_sh = envFloatDefault("TF_ERGO_TREE_X1B_SCALE_SH", 0.95),
+-            .tree_x1bc_scale = envFloatDefault("TF_ERGO_TREE_X1BC_SCALE", 1.12),
+-            .tree_axb_scale = envFloatDefault("TF_ERGO_TREE_AXB_SCALE", 0.95),
++            .tree_x1bc_scale = envFloatDefault("TF_ERGO_TREE_X1BC_SCALE", 0.95),
++            .tree_axb_scale = envFloatDefault("TF_ERGO_TREE_AXB_SCALE", 1.02),
+             .tree_temp_gamma = envFloatDefault("TF_ERGO_TREE_TEMP_GAMMA", 0.35),
+             .tree_temp_q = envBoolDefault("TF_ERGO_TREE_TEMP_Q", true),
+             .r24_log = envBoolDefault("TF_ERGO_R25_LOG", envBoolDefault("TF_ERGO_R24_LOG", false)),
