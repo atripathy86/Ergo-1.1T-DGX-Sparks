@@ -107,7 +107,7 @@ Upstream [TensorFold](https://github.com/ashhart/TensorFold) (`bf1a2eb2`) includ
      sudo exportfs -ra
      ```
 2. **Optional local overrides:** copy `scripts/local.sh.example` to `scripts/local.sh` (gitignored).
-   - **Switchless ring cabling:** if running without a switch (`./start-switchless.sh`), cable the four Sparks in a ring (`spark1` ↔ `spark2` ↔ `spark3` ↔ `spark4` ↔ `spark1`, one subnet per cable) and list `WORKER`, `WORKER2`, `WORKER3` in `scripts/local.sh` in ring order. `start-switchless.sh` auto-detects the ring, generates per-rank NCCL graphs, enables RoCE relay (`TF_TP_ROCE_RELAY=1`), and auto-detects `MASTER_ADDR` / `NFS_SERVER` from Tailscale or your LAN (falling back to LAN/TCP if no RDMA links are up).
+   - **Switchless ring cabling:** if running without a switch (`./start-switchless.sh`), cable the four Sparks in a ring (`spark1` ↔ `spark2` ↔ `spark3` ↔ `spark4` ↔ `spark1`, one subnet per cable) and list `WORKER`, `WORKER2`, `WORKER3` in `scripts/local.sh` in ring order. `start-switchless.sh` auto-detects the ring, generates per-rank NCCL graphs, configures NCCL ring routing (`TF_COMM_BACKEND=nccl`, `TF_TP_PLAN_LINK=nccl`, `TF_TP_ROCE_RELAY=0`), and auto-detects `MASTER_ADDR` / `NFS_SERVER` from Tailscale or your LAN (falling back to LAN/TCP if no RDMA links are up).
 3. **Build & distribute the Docker image** across `spark1`..`spark4` (or let `./start.sh` do it automatically):
    ```bash
    ./scripts/prepare.sh          # default: mul1 (2.5bpw & 3bpw)

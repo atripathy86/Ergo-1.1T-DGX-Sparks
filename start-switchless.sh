@@ -3,7 +3,7 @@
 # Cable the Sparks as a ring in rank order: rank 0 - rank 1 - rank 2 - rank 3 - rank 0, each Spark's two CX7 ports
 # to its two neighbours, one subnet per cable, and list WORKER, WORKER2, WORKER3 in scripts/local.sh in that order.
 # scripts/switchless.sh discovers the ring, verifies rank order, generates per-rank NCCL graph files, and enables
-# RoCE relay (TF_TP_ROCE_RELAY=1) + NCCL ring routing (or falls back to LAN/TCP if no RDMA links are up).
+# NCCL ring routing (TF_COMM_BACKEND=nccl, TF_TP_PLAN_LINK=nccl, TF_TP_ROCE_RELAY=0) (or falls back to LAN/TCP if no RDMA links are up).
 #
 # MASTER_ADDR must be an address of this Spark every worker reaches. If unset and tailscale is up, this script uses
 # this Spark's Tailscale IPv4; otherwise scripts/switchless.sh auto-detects the LAN IP toward WORKER / default route.

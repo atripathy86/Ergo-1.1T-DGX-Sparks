@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Switchless 4-Spark TP=4 helpers (sourced by start.sh when FABRIC_EXPECT=ring).
 # Discovers direct-connect ConnectX-7 ring links across spark1..spark4, builds per-rank NCCL ring graph files,
-# and configures RoCE relay (TF_TP_ROCE_RELAY=1) + NCCL ring routing, or falls back to LAN/TCP if no RDMA links are up.
+# and configures NCCL ring routing (TF_COMM_BACKEND=nccl, TF_TP_PLAN_LINK=nccl, TF_TP_ROCE_RELAY=0), or falls back to LAN/TCP if no RDMA links are up.
 [[ "${_ERGO_SWITCHLESS_LOADED:-0}" == 1 ]] && return 0
 _ERGO_SWITCHLESS_LOADED=1
 
@@ -243,10 +243,10 @@ setup_switchless() {
     SL_MODE="ring"
     _sl_write_ring_graphs
 
-    export TF_COMM_BACKEND="${TF_COMM_BACKEND:-roce}"
-    export TF_TP_ROCE_RELAY="${TF_TP_ROCE_RELAY:-1}"
+    export TF_COMM_BACKEND="${TF_COMM_BACKEND:-nccl}"
+    export TF_TP_ROCE_RELAY="${TF_TP_ROCE_RELAY:-0}"
     export TF_TP_ROCE_FALLBACK="${TF_TP_ROCE_FALLBACK:-nccl}"
-    export TF_TP_PLAN_LINK="${TF_TP_PLAN_LINK:-rdma}"
+    export TF_TP_PLAN_LINK="${TF_TP_PLAN_LINK:-nccl}"
     export NCCL_ALGO="${NCCL_ALGO:-Ring}"
     export NCCL_IB_MERGE_NICS="${NCCL_IB_MERGE_NICS:-0}"
     export NCCL_CROSS_NIC="${NCCL_CROSS_NIC:-1}"
