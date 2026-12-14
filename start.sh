@@ -107,6 +107,7 @@ common_env() {
     -e "TF_ERGO_DENSE_Q8=${TF_ERGO_DENSE_Q8}"
     -e "TENSORFOLD_PREFILL_SHARE=${PREFILL_SHARE}"
   )
+  [[ -z "${TENSORFOLD_API_KEY:-}" ]] || args+=(-e "TENSORFOLD_API_KEY=${TENSORFOLD_API_KEY}")
   [[ -z "${PREFILL_BUDGET:-}" ]] || args+=(-e "TENSORFOLD_PREFILL_BUDGET=${PREFILL_BUDGET}")
   [[ -z "${TF_EXTRA_EOS:-}" ]] || args+=(-e "TF_EXTRA_EOS=${TF_EXTRA_EOS}")
   [[ -z "${TF_ERGO_NO_GRAPH:-}" ]] || args+=(-e "TF_ERGO_NO_GRAPH=${TF_ERGO_NO_GRAPH}")
